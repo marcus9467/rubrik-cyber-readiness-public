@@ -17,6 +17,10 @@ def user(domain="LOCAL", totp=True, owner=False, last=RECENT):
     }
 
 
+ALL_OK = {k: "ok" for k in ("identity", "mfa", "quorum", "inventory", "dhrc", "sla", "access", "clusters",
+                            "threat", "detection", "recovery", "offsite")}
+
+
 def hardened():
     return {
         "customer": "FIX", "collected_at": RECENT, "status": {},

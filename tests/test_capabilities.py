@@ -182,7 +182,7 @@ def test_ceilings_name_the_findings_that_lift_them():
 
 
 def _no_ad_metric(**det):
-    """Live-tenant shape: the cluster health score came back with no per-cluster Anomaly Detection metric."""
+    """Real-bundle shape: the cluster health score came back with no per-cluster Anomaly Detection metric."""
     d = data(detection={"settings": {}, "hunts": {"total": 0, "last90": 0, "latest": None}, **det})
     d["dhrc"]["scores"].pop("ANOMALIES_DETECTED")
     return d

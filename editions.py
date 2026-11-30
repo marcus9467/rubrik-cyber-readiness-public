@@ -2,7 +2,8 @@
 
   Foundation  no Data Threat Analytics
   Business    Anomaly Detection only
-  Enterprise  everything: Anomaly Detection, Threat Monitoring, Threat Hunting and Sensitive Data Discovery
+  Enterprise  everything: Anomaly Detection, Threat Monitoring, Threat Hunting, Sensitive Data Discovery and
+              Orchestrated Recovery
 
 Edition is a label and never an input to a score. Every tenant is measured against the full standard, so a gap in
 an Enterprise capability is a gap whatever edition the tenant holds, and the report says which edition closes it.
@@ -16,6 +17,17 @@ CAPABILITY_EDITION = {
     "Threat Monitoring": ENTERPRISE,
     "Threat Hunting": ENTERPRISE,
     "Sensitive Data Discovery": ENTERPRISE,
+    "Orchestrated Recovery": ENTERPRISE,
+}
+
+# Sold as separate licences, not by edition. Identity Recovery is sized per user; Identity Resilience is a per-user
+# uplift on it (identity monitoring and roll-forward). RCV Premium (RCV tier RECOVERY) backs Orchestrated Recovery
+# testing for cloud workloads and is not relevant on-prem.
+SEPARATE_LICENSE = {
+    "Identity Recovery": "per user",
+    "Identity Resilience": "per user, uplift on Identity Recovery",
+    "DevOps Protection": "separate licence",
+    "RCV Premium": "RCV tier RECOVERY, cloud recovery testing only",
 }
 
 # Rule id -> capability it closes the gap on.

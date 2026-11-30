@@ -14,7 +14,6 @@ import capabilities
 from editions import bucket, edition_of
 from frameworks import framework_of
 import rbac
-import tier0
 from remediation import REMEDIATION
 
 SEVERITY_PENALTY = {"critical": 25, "high": 15, "medium": 7, "low": 3, "info": 0}
@@ -52,19 +51,19 @@ def id_totp_missing(d):
     users = d.get("identity", {}).get("users")
     if not users:
         return None
-    local = [u for u in users if u["totpStatus"]["isSupported"]]
-    missing = [u for u in local if not u["totpStatus"]["isEnabled"]]
+    local = [u for u in users if (u.get("totpStatus") or {}).get("isSupported") is True]
+    missing = [u for u in local if (u.get("totpStatus") or {}).get("isEnabled") is False]
     if not missing:
         return None
     cockpit = ""
     for m in (d.get("dhrc", {}).get("scores", {}).get("SECURITY_CONFIG", {}) or {}).get("metrics", []):
         # Only a citation: a null or missing value must never stop the finding itself from firing.
         if m.get("metric") == "USERS_USING_TOTP" and m.get("value") is not None and m.get("maxValue") is not None:
-            cockpit = (f" The RSC cockpit reports {m['value']:.0f} of {m['maxValue']:.0f} users using TOTP; "
+            cockpit = (f" The RSC cockpit reports {m['value']:,.0f} of {m['maxValue']:,.0f} users using TOTP; "
                        "it can differ slightly from this user-list count (population not reproducible via API).")
     return _f("ID-1", "Identity", "high", "Local users without TOTP configured",
-              f"{len(missing)} of {len(local)} local users have no TOTP configured "
-              f"({len(users) - len(local)} SSO users are not applicable; RSC marks them NA_SSO)." + cockpit,
+              f"{len(missing):,} of {len(local):,} local users have no TOTP configured "
+              f"({len(users) - len(local):,} users report TOTP unsupported or have unavailable TOTP metadata)." + cockpit,
               "Have each user enroll TOTP, then enforce it globally (see MFA-1).", "fix_now")
 
 
@@ -77,7 +76,7 @@ def id_stale_users(d):
     if not stale:
         return None
     return _f("ID-2", "Identity", "medium", f"Local users inactive for {STALE_DAYS}+ days",
-              f"{len(stale)} of {len(local)} local users have not logged in for {STALE_DAYS} days or ever.",
+              f"{len(stale):,} of {len(local):,} local users have not logged in for {STALE_DAYS} days or ever.",
               "Disable or remove unused local accounts; prefer SSO for people.", "fix_now")
 
 
@@ -89,7 +88,7 @@ def id_account_owners(d):
     if owners <= 2:
         return None
     return _f("ID-3", "Identity", "medium", "Many account owners",
-              f"{owners} users hold account owner (guidance: 2 or fewer).",
+              f"{owners:,} users hold account owner (guidance: 2 or fewer).",
               "Reduce to the minimum (typically 2 break-glass owners) and use scoped roles for everyone else.",
               "fix_now")
 
@@ -102,7 +101,7 @@ def id_service_accounts(d):
     if not stale:
         return None
     return _f("ID-4", "Identity", "medium", "Unused service accounts",
-              f"{len(stale)} of {len(sa)} service accounts have not authenticated in {STALE_DAYS} days or ever.",
+              f"{len(stale):,} of {len(sa):,} service accounts have not authenticated in {STALE_DAYS} days or ever.",
               "Delete service accounts no longer in use and rotate secrets on the rest.", "fix_now")
 
 
@@ -231,8 +230,8 @@ def r_admin_share(d):
     sso = sum(u["domain"] != "LOCAL" for u in admins)
     return _f("R-1", "RBAC", "high" if share > ADMIN_SHARE_HIGH else "medium",
               "Most users hold a full-admin role",
-              f"{len(admins)} of {len(users)} users ({share:.0%}) hold an admin-equivalent role "
-              f"({len(admins) - sso} local, {sso} SSO). {rbac.describe_extra(admins, acc)} {_basis(acc)}".replace("  ", " "),
+              f"{len(admins):,} of {len(users):,} users ({share:.0%}) hold an admin-equivalent role "
+              f"({len(admins) - sso:,} local, {sso:,} SSO). {rbac.describe_extra(admins, acc)} {_basis(acc)}".replace("  ", " "),
               "Create scoped roles (for example per workload type or per team) and move day-to-day users "
               "off Administrator. For SSO, map IdP groups to scoped roles.", "fix_now")
 
@@ -248,7 +247,7 @@ def r_admin_service_accounts(d):
     share = len(admins) / len(sa)
     return _f("R-2", "RBAC", "high" if share > ADMIN_SHARE_HIGH else "medium",
               "Service accounts with full-admin rights",
-              f"{len(admins)} of {len(sa)} service accounts ({share:.0%}) hold an admin-equivalent role. "
+              f"{len(admins):,} of {len(sa):,} service accounts ({share:.0%}) hold an admin-equivalent role. "
               f"{rbac.describe_extra(admins, acc)} A leaked client secret for any of them would carry "
               f"administrator-level access.".replace("  ", " "),
               "Give each integration a role limited to what it calls, and rotate secrets on the rest.",
@@ -260,12 +259,12 @@ def r_admin_without_totp(d):
     if not users:
         return None
     acc = d.get("access", {})
-    risky = [u for u in users if _is_admin(u, acc) and u["totpStatus"]["isSupported"]
-             and not u["totpStatus"]["isEnabled"]]
+    risky = [u for u in users if _is_admin(u, acc) and (u.get("totpStatus") or {}).get("isSupported") is True
+             and (u.get("totpStatus") or {}).get("isEnabled") is False]
     if not risky:
         return None
     return _f("R-3", "RBAC", "high", "Local admins without TOTP",
-              f"{len(risky)} local users with an admin-equivalent role have no TOTP configured. "
+              f"{len(risky):,} local users with an admin-equivalent role have no TOTP configured. "
               f"{rbac.describe_extra(risky, acc)}".strip(),
               "Enroll these accounts in TOTP first; they carry the most risk if a password leaks.", "fix_now")
 
@@ -284,9 +283,9 @@ def r_custom_admin_roles(d):
     names = {r["name"] for r in custom}
     holders = sum(any(x["name"] in names for x in u.get("roles", [])) for u in users)
     return _f("R-4", "RBAC", "medium", "Custom roles with admin-equivalent rights",
-              f"{len(custom)} of {len([r for r in roles if not r.get('isReadOnly')])} custom roles can "
+              f"{len(custom):,} of {len([r for r in roles if not r.get('isReadOnly')]):,} custom roles can "
               f"manage users or roles, change quorum, remove backups, or hold a very broad permission set "
-              f"(held by {holders} users). A role name does not show this.",
+              f"(held by {holders:,} users). A role name does not show this.",
               "Review each flagged role's permissions and remove what the team does not need.", "fix_now")
 
 
@@ -304,8 +303,8 @@ def r_sso_admin_groups(d):
     users = d.get("identity", {}).get("users") or []
     local_admins = sum(u["domain"] == "LOCAL" and _is_admin(u, acc) for u in users)
     return _f("R-5", "RBAC", "medium", "SSO groups mapped to admin roles",
-              f"{len(admin_groups)} of {len(groups)} SSO groups map to an admin-equivalent role, covering "
-              f"{covered} users who have signed in; {local_admins} local users also hold admin. Anyone "
+              f"{len(admin_groups):,} of {len(groups):,} SSO groups map to an admin-equivalent role, covering "
+              f"{covered:,} users who have signed in; {local_admins:,} local users also hold admin. Anyone "
               f"added to these groups in the IdP becomes an RSC admin.",
               "Map groups to scoped roles, keep admin groups small with named owners, and review "
               "membership on a schedule.", "fix_now")
@@ -321,9 +320,9 @@ def s_retention_lock(d):
         return None
     sev = "high" if s["inUseLocked"] == 0 else "medium"
     return _f("S-1", "Immutability", sev, "Few SLAs use retention lock",
-              f"{s['inUseLocked']} of {s['inUse']} SLAs with protected objects are retention locked "
-              f"({s['retentionLocked']} of {s['total']} overall); only {s['objectsOnLockedSlas']} objects "
-              f"sit on a locked SLA out of {s['objectsOnAnySla']} on any SLA.",
+              f"{s['inUseLocked']:,} of {s['inUse']:,} SLAs with protected objects are retention locked "
+              f"({s['retentionLocked']:,} of {s['total']:,} overall); only {s['objectsOnLockedSlas']:,} objects "
+              f"sit on a locked SLA out of {s['objectsOnAnySla']:,} on any SLA.",
               "Apply a retention-locked SLA to critical workloads so snapshots cannot be shortened or deleted early.",
               "fix_now")
 
@@ -333,8 +332,84 @@ def s_immutable_archive(d):
     if not s or not s["withArchival"] or s["withImmutableArchival"]:
         return None
     return _f("S-2", "Immutability", "medium", "No archival specs use compliance immutability",
-              f"{s['withArchival']} SLAs archive data, none with compliance immutability enabled.",
+              f"{s['withArchival']:,} SLAs archive data, none with compliance immutability enabled.",
               "Enable compliance immutability on archival locations for locked SLAs.", "fix_now")
+
+
+# Archive types RSC reports. RCV sits outside the customer's tenancy; the cloud types are a storage account the
+# customer owns; NFS / S3-compatible object stores sit on the customer's own network.
+RCV_TYPES = {"RCS_AZURE", "RCV_AWS", "RCV_GCP"}
+NOT_ISOLATED_HIGH = 0.5    # GUIDANCE: share of archived bytes outside RCV that moves this to high
+NOT_ISOLATED_MEDIUM = 0.1  # GUIDANCE
+
+
+def s_archive_isolation(d):
+    """Archive held in storage the customer's own administrators control is not an isolated copy.
+
+    A storage account in the customer's tenant can be deleted, or its keys rotated, by anyone who holds that tenant,
+    which is the identity an attacker targets first. Immutability on the blob does not change who can remove the
+    account. The assessor can record a verified exception (for example a separate tenant with its own identity) in
+    `d["_isolated_targets"]` by target id; those bytes are counted as isolated."""
+    a = d.get("archive")
+    t = a.get("targets") if isinstance(a, dict) else None
+    if not isinstance(t, list):
+        return None
+    excepted = set(d.get("_isolated_targets") or ())
+    live = [x for x in t if not x.get("readOnly") and (x.get("bytes") or 0) > 0]
+    own = [x for x in live if x.get("type") not in RCV_TYPES and x.get("id") not in excepted]
+    total = sum(x["bytes"] for x in live)
+    own_b = sum(x["bytes"] for x in own)
+    if not total or not own_b:
+        return None
+    share = own_b / total
+    sev = "high" if share >= NOT_ISOLATED_HIGH else "medium" if share >= NOT_ISOLATED_MEDIUM else "low"
+    kinds = sorted({x.get("type") or "unknown" for x in own})
+    return _f("S-3", "Immutability", sev, "Archive copies sit in storage the customer's own admins control",
+              f"{own_b / 1e12:,.0f} TB of {total / 1e12:,.0f} TB archived ({share:.0%}) is on {len(own)} target"
+              f"{'s' if len(own) != 1 else ''} in the customer's own storage ({', '.join(kinds)}), not an isolated "
+              "vault. Anyone holding that tenant or network can delete it, whatever the blob immutability setting."
+              + (f" {len(excepted)} target(s) were recorded as verified isolated and are not counted." if excepted else ""),
+              "Move the archive for critical workloads to Rubrik Cloud Vault, or to a tenant with separate identity, "
+              "and record the evidence.", "fix_now")
+
+
+LOCAL_DAYS_MIN = 14   # GUIDANCE: below this, a recovery that has to go back further depends on the archive
+LOCAL_SHARE_MAX = 0.25  # GUIDANCE: local retention under this share of total retention counts as short
+
+
+def s_local_retention(d):
+    """Short local retention under long total retention: most recovery points exist only in the archive.
+
+    A recovery that must reach back past the local window rehydrates from cloud, which is slower, and threat hunting
+    and anomaly scans do not run across archived snapshots in the same way."""
+    from collectors.sla import retention_days
+    s = d.get("sla")
+    if not isinstance(s, dict):
+        return None
+    rows = []
+    for n in s.get("slas") or []:
+        if not isinstance(n, dict) or not n.get("protectedObjectCount") or not n.get("archivalSpecs"):
+            continue
+        local, total = retention_days(n)
+        if local is None or not total or local >= total:
+            continue
+        if local < LOCAL_DAYS_MIN and local / total <= LOCAL_SHARE_MAX:
+            rows.append((local, total, n["protectedObjectCount"]))
+    if not rows:
+        return None
+    objs = sum(r[2] for r in rows)
+    known = sum(n.get("protectedObjectCount") or 0 for n in s.get("slas") or []
+                if isinstance(n, dict) and n.get("archivalSpecs"))
+    lo, hi = min(r[0] for r in rows), max(r[0] for r in rows)
+    longest = max(r[1] for r in rows)
+    span = f"{lo:g} days" if lo == hi else f"{lo:g} to {hi:g} days"
+    sev = "high" if known and objs / known >= 0.5 else "medium"
+    return _f("S-4", "Immutability", sev, "Short local retention: most recovery points live only in the archive",
+              f"{len(rows)} archiving SLA Domain{'s' if len(rows) != 1 else ''} covering {objs:,} object records keep "
+              f"{span} on the cluster against up to {longest:g} days total. A recovery that reaches back past the local "
+              "window restores from the archive, more slowly, and backup-side threat hunting covers less of it.",
+              "Extend local retention on the SLAs that protect critical workloads, using spare cluster capacity, so "
+              "the clean-copy search and fast restore cover a realistic dwell time.", "fix_now")
 
 
 # ---- Coverage -------------------------------------------------------------------------------
@@ -344,8 +419,8 @@ def c_unprotected(d):
     if not u or not u["total"]:
         return None
     return _f("C-1", "Coverage", "high", "Active objects with no protection",
-              f"{u['noSla']} active objects have no SLA and {u['doNotProtect']} are set to Do Not Protect "
-              f"(object records, not distinct workloads; {u['logicalBytes'] / 1e12:.0f} TB logical).",
+              f"{u['noSla']:,} active objects have no SLA and {u['doNotProtect']:,} are set to Do Not Protect "
+              f"(object records, not distinct workloads; {u['logicalBytes'] / 1e12:,.0f} TB logical).",
               "Review each class; assign an SLA or document the exception.", "process")
 
 
@@ -357,7 +432,7 @@ def c_nonprod(d):
     if not n["unprotected"]:
         return None
     return _f("C-2", "Coverage", "medium", "Likely test/dev VMs unprotected",
-              f"{n['unprotected']} of {n['total']} VMs whose name suggests non-production have no SLA "
+              f"{n['unprotected']:,} of {n['total']:,} VMs whose name suggests non-production have no SLA "
               f"(name-pattern heuristic; confirm with the customer).",
               "Protect or explicitly exclude non-production workloads; use vCenter folders or tags so "
               "environment is machine-readable.", "process")
@@ -368,7 +443,7 @@ def c_partial(d):
     if not v or not v["partiallyProtected"]:
         return None
     return _f("C-3", "Coverage", "medium", "VMs protected from some clusters only",
-              f"{v['partiallyProtected']} of {v['activeVms']} VMs are protected via some clusters but not others.",
+              f"{v['partiallyProtected']:,} of {v['activeVms']:,} VMs are protected via some clusters but not others.",
               "Assign the SLA at the vCenter or folder level so every cluster inherits it.", "fix_now")
 
 
@@ -382,10 +457,10 @@ def c_backup_health(d):
     assessed = b["inCompliance"] + b["outOfCompliance"]
     share = b["outOfCompliance"] / assessed
     unknown = b["notAvailable"] + b["empty"]
-    ev = (f"{b['outOfCompliance']} of {assessed} protected active objects missed snapshots against their SLA "
+    ev = (f"{b['outOfCompliance']:,} of {assessed:,} protected active objects missed snapshots against their SLA "
           f"in the past 7 days (object records, not distinct workloads).")
     if unknown:
-        ev += f" A further {unknown} could not be assessed by RSC and are not counted."
+        ev += f" A further {unknown:,} could not be assessed by RSC and are not counted."
     return _f("C-5", "Coverage", "high" if share >= BACKUP_HEALTH_HIGH else "medium",
               "Protected objects are missing snapshots", ev,
               "Find why each object is out of compliance before the next incident; a protected object that "
@@ -393,22 +468,6 @@ def c_backup_health(d):
 
 
 # ---- Platform / threat ----------------------------------------------------------------------
-
-def c_tier0(d):
-    rows = d.get("inventory", {}).get("unprotected", {}).get("rows")
-    if not rows:
-        return None
-    found = tier0.find(rows)
-    if not found:
-        return None
-    structural = [e for e in found if e["confidence"] == "structural"]
-    kinds = sorted({e["kind"] for e in found})
-    ev = (f"{len(found)} likely Tier-0 assets have no protection ({len(structural)} by RSC object type, "
-          f"{len(found) - len(structural)} by name only), such as {', '.join(e['name'] for e in found[:2])}.")
-    return _f("C-4", "Coverage", "critical" if structural else "high",
-              "Likely Tier-0 assets unprotected", ev,
-              "Protect identity, vCenter and core network services first, with retention lock.", "fix_now")
-
 
 def cl_encryption(d):
     c = d.get("clusters")
@@ -506,7 +565,7 @@ def t_open_sensitive(d):
     if not m or not m["value"]:
         return None
     return _f("T-2", "Sensitive Data Discovery", "high", "Sensitive files with open access",
-              f"RSC reports {int(m['value'])} of {int(m['maxValue'])} sensitive files with open access.",
+              f"RSC reports {int(m['value']):,} of {int(m['maxValue']):,} sensitive files with open access.",
               "Review and tighten permissions on the flagged files.", "process")
 
 
@@ -549,7 +608,7 @@ def t_email_unused(d):
     if not _ok(e) or not e.get("users") or e.get("emailEnabled"):
         return None
     return _f("T-6", "Alerting", "medium", "No one receives RSC email notifications",
-              f"None of {e['users']} users has email notifications on. RSC sends no email unless each user is set up, "
+              f"None of {e['users']:,} users has email notifications on. RSC sends no email unless each user is set up, "
               "so anyone who relies on email, including the security team, hears nothing.",
               "Set up email for the people who respond, and route the critical alerts to security as well.", "process")
 
@@ -640,7 +699,7 @@ def _offsite(d, rule_id, key, known_key, title, what, fix):
                 f"relic and archived records) was used instead.")
     what_objects = "active protected objects" if active and not fell_back else "object records"
     return _f(rule_id, "Recovery", sev, title,
-              f"{o[key]} of {o[known_key]} {what_objects} ({share:.0%}) {what} "
+              f"{o[key]:,} of {o[known_key]:,} {what_objects} ({share:.0%}) {what} "
               f"(object records, not distinct workloads).{note}",
               fix, "fix_now")
 
@@ -699,7 +758,7 @@ RULES = [
     mfa_not_enforced, mfa_remember, q_disabled, q_single_approver,
     a_allowlist, a_lockout, a_no_sso, a_password,
     r_admin_share, r_admin_service_accounts, r_admin_without_totp, r_custom_admin_roles, r_sso_admin_groups,
-    s_retention_lock, s_immutable_archive, c_unprotected, c_nonprod, c_partial, c_tier0, c_backup_health,
+    s_retention_lock, s_immutable_archive, s_archive_isolation, s_local_retention, c_unprotected, c_nonprod, c_partial, c_backup_health,
     cl_encryption, cl_tunnel, cl_tpr_unknown, t_threat_monitoring, t_cdm_not_assessed, t_cdm_smart_scan,
     t_open_sensitive,
     t_anomaly_alerts, t_event_forwarding, t_webhooks_failing,
@@ -710,13 +769,16 @@ RULES = [
 ]
 
 
-def score(bundle, not_licensed=(), confirmed_active=()):
+def score(bundle, not_licensed=(), confirmed_active=(), isolated_targets=()):
     """not_licensed: capability names (capabilities.LICENSE_ALIASES values) the customer does not license.
-    confirmed_active: capability names the assessor confirms are on everywhere. Both are the assessor's word."""
+    confirmed_active: capability names the assessor confirms are on everywhere.
+    isolated_targets: archive target ids the assessor verified as isolated (separate tenant and identity).
+    All three are the assessor's word."""
     data = dict(bundle["data"])
     data["_status"] = bundle["status"]  # the capability rules need to tell "collector failed" from "never ran"
     data["_not_licensed"] = tuple(not_licensed)
     data["_confirmed_active"] = tuple(confirmed_active)
+    data["_isolated_targets"] = tuple(isolated_targets)
     findings, skipped = [], []
     for rule in RULES:
         try:
@@ -738,7 +800,7 @@ def score(bundle, not_licensed=(), confirmed_active=()):
         if c["score"] is not None:
             scores[dom] = min(c["score"], scores.get(dom, 100))
     # Domains with no findings score 100, but only if the collector behind them ran.
-    return {
+    result = {
         "customer": bundle["customer"],
         "collected_at": bundle["collected_at"],
         "collector_status": bundle["status"],
@@ -750,6 +812,7 @@ def score(bundle, not_licensed=(), confirmed_active=()):
         "skipped_rules": skipped,
         "rsc_scores": {k: v["value"] for k, v in data.get("dhrc", {}).get("scores", {}).items()},
     }
+    return result
 
 
 if __name__ == "__main__":

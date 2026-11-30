@@ -62,7 +62,8 @@ def cdm_root(nodes):
         items.append({
             "id": c["id"], "name": c["name"], "isHealthy": bool(c.get("isHealthy")),
             "threatMonitoringEnabled": bool(cfg.get("isThreatMonitoringEnabled")),
-            "dataThreatAnalyticsEnabled": False,
+            # None = not observable for CDM: GetLambdaConfigReply (verified) has no Data Threat Analytics flag.
+            "dataThreatAnalyticsEnabled": None,
             "isYaraProcessingEnabled": bool(cfg.get("orionYaraRemoteProcessingEnabled")),
             "activeDirectoryEnabled": bool(cfg.get("isThreatMonitoringEnabledForActiveDirectory")),
             "smartScanningEnabled": bool(cfg.get("isSmartScanningEnabled")),
@@ -71,7 +72,7 @@ def cdm_root(nodes):
     return {
         "total": len(items),
         "threatMonitoringEnabled": sum(i["threatMonitoringEnabled"] for i in items),
-        "dataThreatAnalyticsEnabled": 0,
+        "dataThreatAnalyticsEnabled": None,  # not observable for CDM
         "unhealthy": sum(not i["isHealthy"] for i in items),
         "activeDirectoryEnabled": sum(i["activeDirectoryEnabled"] for i in items),
         "smartScanningEnabled": sum(i["smartScanningEnabled"] for i in items),

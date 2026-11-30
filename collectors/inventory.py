@@ -216,6 +216,8 @@ def collect(client):
         "likelyNonProd": len(nonprod),
         "logicalBytes": sum(r["logicalBytes"] or 0 for r in rows),
         "byType": _tally(rows, lambda r: r["objectType"]),
+        "doNotProtectByType": _tally([r for r in rows if r["protectionStatus"] == "DoNotProtect"],
+                                     lambda r: r["objectType"]),
         "byCluster": _tally(rows, lambda r: r["clusterName"]),
         "byLocation": _tally(rows, lambda r: r["location"].split("/")[0] or "unknown")[:25],
         "nonProdByType": _tally(nonprod, lambda r: r["objectType"]),

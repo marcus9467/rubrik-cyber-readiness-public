@@ -102,7 +102,7 @@ def _is_stub(x):
 def _section(data, status, status_key):
     """'ok' | 'error' | 'missing'. missing means the collector never ran (older bundle)."""
     st = (status or {}).get(status_key)
-    if st is not None and st != "ok":
+    if st is not None and st not in ("ok", "partial"):
         return "error"
     return "ok" if status_key in data else "missing"
 

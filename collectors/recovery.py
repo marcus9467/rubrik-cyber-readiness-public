@@ -6,7 +6,7 @@ query Plans($after: String) {
     count
     nodes {
       id name isArchived recoveryPlanStatus recoveryPlanType workloadType numChildren
-      latestRecovery { endTime recoveryOutcome isAdhocRecovery }
+      latestRecovery { endTime recoveryOutcome isAdhocRecovery recoveryType }
       recoverySchedule { nextRunTime }
     }
     pageInfo { hasNextPage endCursor }
@@ -16,6 +16,26 @@ query Plans($after: String) {
 
 
 NOT_ENTITLED = "NOT_ENTITLED"
+
+# G6 (verified): Recovery.recoveryType is RecoveryType = CYBER | FAILOVER | INPLACE | TEST_FAILOVER. TEST_FAILOVER and
+# CYBER (an isolated, clean-room recovery) count as simulation evidence; FAILOVER and INPLACE are real recoveries. A plan
+# with no latestRecovery, or an unrecognised value, is unknown.
+# Plan coverage comes from fields already on RecoveryPlanBasicInfo: workloadType (one type per plan) and numChildren
+# (non-archived children), so it costs no extra query.
+TEST_KINDS = {"TEST_FAILOVER", "CYBER"}
+REAL_KINDS = {"FAILOVER", "INPLACE"}
+
+
+def run_kind(plan):
+    t = (plan.get("latestRecovery") or {}).get("recoveryType")
+    if t in TEST_KINDS:
+        return "test"
+    return "real" if t in REAL_KINDS else "unknown"
+
+
+def coverage(plan):
+    wt, n = plan.get("workloadType"), plan.get("numChildren")
+    return [{"objectType": wt, "count": n}] if wt and isinstance(n, int) and n > 0 else []
 
 
 def collect(client):
@@ -28,7 +48,7 @@ def collect(client):
             raise RuntimeError(f"{NOT_ENTITLED}: the assessment account's role cannot read recovery plans. "
                                f"{str(e)[:200]}") from e
         raise
-    plans = [p for p in nodes if not p.get("isArchived")]
+    plans = [{**p, "coverage": coverage(p), "runKind": run_kind(p)} for p in nodes if not p.get("isArchived")]
     ran = [p for p in plans if p.get("latestRecovery")]
     return {
         "total": len(plans),

@@ -73,6 +73,18 @@ def test_non_retryable_status_fails_immediately():
         raise AssertionError("expected RscError")
 
 
+def test_partial_data_wins_by_default_but_strict_raises_on_field_errors():
+    partial = {"data": {"plans": {"latestRecovery": None}}, "errors": [{"message": "denied: recoveryType"}]}
+    data, _ = run([Resp(body=partial)])
+    assert data == {"plans": {"latestRecovery": None}}
+    try:
+        run([Resp(body=partial)], strict=True)
+    except RscError as e:
+        assert "recoveryType" in str(e)
+    else:
+        raise AssertionError("expected RscError")
+
+
 def test_paginate_reports_progress_to_stderr_not_stdout(capsys=None):
     import io
     pages = [{"c": {"count": 25, "nodes": [1, 2], "pageInfo": {"hasNextPage": i < 11, "endCursor": str(i)}}}

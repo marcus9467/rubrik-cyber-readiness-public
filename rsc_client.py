@@ -48,9 +48,11 @@ class RscClient:
         self.token = body["access_token"]
         self.token_expiry = time.time() + body.get("expires_in", 3600) - 60
 
-    def query(self, gql, variables=None, retries=RETRIES):
+    def query(self, gql, variables=None, retries=RETRIES, strict=False):
         """Run one GraphQL query. Returns the `data` dict; raises RscError on GraphQL errors.
 
+        By default partial data wins over field errors. `strict=True` (preflight) raises on any error, so a denied
+        nested field is named instead of coming back as null.
         Timeouts and connection errors are retried like 429 and 5xx: one slow page must not lose a collector."""
         if time.time() > self.token_expiry:
             self._authenticate()
@@ -70,7 +72,7 @@ class RscClient:
             if r.status_code != 200:
                 raise RscError(f"HTTP {r.status_code}: {r.text[:300]}")
             body = r.json()
-            if body.get("errors") and not body.get("data"):
+            if body.get("errors") and (strict or not body.get("data")):
                 raise RscError(json.dumps(body["errors"])[:500])
             return body.get("data") or {}
         raise RscError("retries exhausted")
