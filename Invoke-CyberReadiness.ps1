@@ -5,11 +5,15 @@
 .DESCRIPTION
     Read-only. Issues GraphQL queries against Rubrik Security Cloud (RSC) with a service account and writes
     bundle.json (raw), plus bundle.redacted.json and redaction-map.json when -Redact is set.
-    The bundle schema is identical to the Python collector (collect.py), so the Rubrik team reads a bundle
-    from either one the same way.
+    The bundle schema is identical to the Python collector (collect.py), so the assessor renders the report
+    from either one with python3 -m readiness.cli.
 
     Runs on Windows PowerShell 5.1 and PowerShell 7+. No modules to install.
 
+.PARAMETER ScopingTemplate
+    Write the scoping CSV (scope and workload rows only) to this path and exit. No service account needed.
+.PARAMETER From
+    With -ScopingTemplate: a completed scoping CSV whose answers are carried into the new template.
 .PARAMETER ServiceAccount
     Path to the service account JSON downloaded from RSC (client_id, client_secret, access_token_uri).
 
@@ -34,10 +38,12 @@
 #>
 [CmdletBinding(DefaultParameterSetName = 'Collect')]
 param(
-    [Parameter(Mandatory, Position = 0)][Alias('Sa')][string]$ServiceAccount,
+    [Parameter(Position = 0)][Alias('Sa')][string]$ServiceAccount,
     [Parameter(ParameterSetName = 'Collect', Mandatory)][string]$Customer,
     [Parameter(ParameterSetName = 'Collect')][string]$Out = (Join-Path $HOME 'CyberReadiness'),
     [Parameter(ParameterSetName = 'Collect')][switch]$Redact,
+    [Parameter(ParameterSetName = 'Scoping', Mandatory)][string]$ScopingTemplate,
+    [Parameter(ParameterSetName = 'Scoping')][string]$From,
     [Parameter(ParameterSetName = 'Preflight', Mandatory)][switch]$Preflight
 )
 
@@ -207,7 +213,9 @@ function Update-RscToken($Client) {
 # 2, 4, 8, 16 seconds, capped at 30. A slow page on a large tenant needs room to recover.
 function Get-Backoff([int]$Attempt) { return [Math]::Min([Math]::Pow(2, $Attempt + 1), 30) }
 
-function Invoke-RscQuery($Client, [string]$Gql, $Variables = @{}, [int]$Retries = 5) {
+# By default partial data wins over field errors. -Strict (preflight) throws on any error, so a denied nested field is
+# named instead of coming back as null.
+function Invoke-RscQuery($Client, [string]$Gql, $Variables = @{}, [int]$Retries = 5, [switch]$Strict) {
     if ((Get-Date) -gt $Client.Expiry) { Update-RscToken $Client }
     $payload = ConvertTo-Json -InputObject ([ordered]@{ query = $Gql; variables = $Variables }) -Depth 20
     $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
@@ -227,7 +235,7 @@ function Invoke-RscQuery($Client, [string]$Gql, $Variables = @{}, [int]$Retries 
         }
         $marked = $script:IsoDateRe.Replace($r.Text, '"' + $script:DateMark + '$1"')
         $body = $marked | ConvertFrom-Json
-        if ($body.errors -and -not $body.data) {
+        if ($body.errors -and ($Strict -or -not $body.data)) {
             $e = ConvertTo-Json -InputObject $body.errors -Depth 20 -Compress
             throw $e.Substring(0, [Math]::Min(500, $e.Length))
         }
@@ -582,7 +590,8 @@ query CdmThreat($after: String) {
                     $items += [ordered]@{
                         id = $c.id; name = $c.name; isHealthy = [bool]$c.isHealthy
                         threatMonitoringEnabled    = [bool]$cfg.isThreatMonitoringEnabled
-                        dataThreatAnalyticsEnabled = $false
+                        # $null = not observable for CDM: GetLambdaConfigReply has no Data Threat Analytics flag.
+                        dataThreatAnalyticsEnabled = $null
                         isYaraProcessingEnabled    = [bool]$cfg.orionYaraRemoteProcessingEnabled
                         activeDirectoryEnabled     = [bool]$cfg.isThreatMonitoringEnabledForActiveDirectory
                         smartScanningEnabled       = [bool]$cfg.isSmartScanningEnabled
@@ -592,8 +601,8 @@ query CdmThreat($after: String) {
                 $out.roots[$t] = [ordered]@{
                     total                      = $items.Count
                     threatMonitoringEnabled    = @($items | Where-Object { $_.threatMonitoringEnabled }).Count
-                    dataThreatAnalyticsEnabled = 0
-                    unhealthy                  = @($items | Where-Object { -not $_.isHealthy }).Count
+                    dataThreatAnalyticsEnabled = $null
+                    unhealthy                 = @($items | Where-Object { -not $_.isHealthy }).Count
                     activeDirectoryEnabled     = @($items | Where-Object { $_.activeDirectoryEnabled }).Count
                     smartScanningEnabled       = @($items | Where-Object { $_.smartScanningEnabled }).Count
                     notAssessed                = $notAssessed
@@ -925,20 +934,22 @@ query Dhrc {
     }
 }
 
-function Get-RcRecovery($Client) {
-    $q = @'
+$script:QRecoveryPlans = @'
 query Plans($after: String) {
   recoveryPlansBasicInfo(after: $after, first: 100) {
     count
     nodes {
       id name isArchived recoveryPlanStatus recoveryPlanType workloadType numChildren
-      latestRecovery { endTime recoveryOutcome isAdhocRecovery }
+      latestRecovery { endTime recoveryOutcome isAdhocRecovery recoveryType }
       recoverySchedule { nextRunTime }
     }
     pageInfo { hasNextPage endCursor }
   }
 }
 '@
+
+function Get-RcRecovery($Client) {
+    $q = $script:QRecoveryPlans
     try { $nodes = Invoke-RscPaginate $Client $q 'recoveryPlansBasicInfo' }
     catch {
         # "Not entitled to access this resource" means the assessment account's role cannot read recovery plans. It is a
@@ -949,7 +960,22 @@ query Plans($after: String) {
         throw
     }
     $plans = @($nodes | Where-Object { -not $_.isArchived })
-    $ran = @($plans | Where-Object { $_.latestRecovery })
+    # G6: coverage[] from workloadType + numChildren, runKind from latestRecovery.recoveryType (TEST_FAILOVER and CYBER
+    # are simulation evidence; FAILOVER and INPLACE are real; anything else unknown). Keep in step with collectors/recovery.py.
+    foreach ($p in $plans) {
+        $wt = Get-Prop $p 'workloadType'; $nc = Get-Prop $p 'numChildren'
+        $cov = @()
+        if ($wt -and (($nc -is [int]) -or ($nc -is [long])) -and $nc -gt 0) {
+            $cov = @([ordered]@{ objectType = $wt; count = $nc })
+        }
+        $rt = Get-Prop (Get-Prop $p 'latestRecovery') 'recoveryType'
+        $kind = 'unknown'
+        if (@('TEST_FAILOVER', 'CYBER') -contains $rt) { $kind = 'test' }
+        elseif (@('FAILOVER', 'INPLACE') -contains $rt) { $kind = 'real' }
+        Set-Prop $p 'coverage' $cov
+        Set-Prop $p 'runKind' $kind
+    }
+    $ran =@($plans | Where-Object { $_.latestRecovery })
     return [ordered]@{
         total          = $plans.Count
         configured     = @($plans | Where-Object { $_.recoveryPlanStatus -eq 'CONFIGURED' }).Count
@@ -1299,6 +1325,812 @@ query Unprotected($after: String) {
     return $s
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Restart estate and proof collectors (ports of collectors/_estate_common.py, protected.py, directory.py, saas.py,
+# licensing.py and restores.py). Queries only. Keep GraphQL strings, caps and output keys in step with the Python.
+# A failed section becomes { error, notAssessed: true } and never stops the run.
+# ---------------------------------------------------------------------------------------------------------------
+
+function Get-RcNotAssessed($Message) {
+    $text = Get-Str $Message
+    if ($text.ToLower().Contains('not entitled')) {
+        $text = "NOT_ENTITLED: the assessment account's role cannot read this resource"
+    }
+    else { $text = $text.Substring(0, [Math]::Min(200, $text.Length)) }
+    return [ordered]@{ error = $text; notAssessed = $true }
+}
+
+function Test-RcNotAssessed($Node) { return (Test-IsMap $Node) -and [bool](Get-Prop $Node 'notAssessed') }
+
+function Test-ProtectedSla($Sla) {
+    if (-not $Sla) { return $false }
+    $id = Get-Prop $Sla 'id'
+    return [bool]($id -and (@('UNPROTECTED', 'DO_NOT_PROTECT') -notcontains $id))
+}
+
+function Get-SnappableCount($Client, $Filter) {
+    $q = 'query($f: SnappableFilterInput){snappableConnection(first:1, filter:$f){count}}'
+    return (Invoke-RscQuery $Client $q @{ f = $Filter }).snappableConnection.count
+}
+
+# Walks a connection but stops once $Cap nodes are held. Returns Nodes, Count (server total), Truncated.
+function Invoke-RscPaginateCapped($Client, [string]$Gql, [string]$Path, [int]$Cap, $Variables = @{}) {
+    $nodes = New-Object System.Collections.Generic.List[object]
+    $after = $null
+    $count = $null
+    $haveCount = $false
+    while ($true) {
+        $vars = @{}
+        foreach ($k in $Variables.Keys) { $vars[$k] = $Variables[$k] }
+        $vars['after'] = $after
+        $conn = Invoke-RscQuery $Client $Gql $vars
+        foreach ($key in $Path.Split('.')) { $conn = $conn.$key }
+        if ($null -eq $conn) { throw "no connection at '$Path' in the response" }
+        if (-not $haveCount) { $haveCount = $true; if (Test-Prop $conn 'count') { $count = $conn.count } }
+        foreach ($n in @($conn.nodes)) { if ($null -ne $n) { $nodes.Add($n) } }
+        if (-not $conn.pageInfo.hasNextPage) {
+            return [pscustomobject]@{ Nodes = $nodes.ToArray(); Count = $count; Truncated = $false }
+        }
+        if ($nodes.Count -ge $Cap) {
+            return [pscustomobject]@{ Nodes = $nodes.GetRange(0, $Cap).ToArray(); Count = $count; Truncated = $true }
+        }
+        $after = $conn.pageInfo.endCursor
+    }
+}
+
+# Rows ordered by the string form of one key, ordinal (Python sorted by str key).
+function Sort-ByOrdinalKey($Items, [string]$Prop) {
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($i in $Items) { $list.Add($i) }
+    $p = $Prop
+    $list.Sort([Comparison[object]] { param($a, $b) [string]::CompareOrdinal((Get-Str $a[$p]), (Get-Str $b[$p])) })
+    return , $list.ToArray()
+}
+
+$script:QProtected = @'
+query Protected($after: String) {
+  snappableConnection(
+    after: $after
+    first: 500
+    filter: {protectionStatus: [Protected], objectState: [ACTIVE]}
+  ) {
+    count
+    nodes {
+      id fid name objectType complianceStatus lastSnapshot protectedOn
+      slaDomain { name }
+      cluster { name }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+function Get-RcProtected($Client, [int]$Cap = 5000) {
+    $protQ = $script:QProtected
+    try {
+        $page = Invoke-RscPaginateCapped $Client $protQ 'snappableConnection' $Cap
+        $seen = New-Object System.Collections.Generic.HashSet[string]
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($n in $page.Nodes) {
+            $fid = $n.fid; if (-not $fid) { $fid = $n.id }
+            # The same object is listed once per replicating cluster under one id. Keep the first.
+            if (-not $seen.Add([string]$fid)) { continue }
+            $cluster = 'unknown'
+            if ($n.cluster -and $n.cluster.name) { $cluster = $n.cluster.name }
+            $sla = $null
+            if ($n.slaDomain) { $sla = $n.slaDomain.name }
+            $rows.Add([ordered]@{
+                    fid              = $fid
+                    name             = $n.name
+                    objectType       = $n.objectType
+                    clusterName      = $cluster
+                    slaName          = $sla
+                    lastSnapshot     = $n.lastSnapshot
+                    complianceStatus = $n.complianceStatus
+                    protectedOn      = $n.protectedOn
+                })
+        }
+        $groups = [ordered]@{}
+        foreach ($r in $rows) {
+            $gk = Get-Str $r['objectType']
+            if (-not $groups.Contains($gk)) {
+                $groups[$gk] = [ordered]@{ key = $r['objectType']; count = 0; lastSnapshotOldest = $null; lastSnapshotNewest = $null }
+            }
+            $g = $groups[$gk]
+            $g['count'] = $g['count'] + 1
+            $ls = $r['lastSnapshot']
+            if ($ls) {
+                if ($null -eq $g['lastSnapshotOldest'] -or [string]::CompareOrdinal([string]$ls, [string]$g['lastSnapshotOldest']) -lt 0) { $g['lastSnapshotOldest'] = $ls }
+                if ($null -eq $g['lastSnapshotNewest'] -or [string]::CompareOrdinal([string]$ls, [string]$g['lastSnapshotNewest']) -gt 0) { $g['lastSnapshotNewest'] = $ls }
+            }
+        }
+        $glist = New-Object System.Collections.Generic.List[object]
+        foreach ($g in $groups.Values) { $glist.Add($g) }
+        $glist.Sort([Comparison[object]] {
+                param($a, $b)
+                if ($a['count'] -ne $b['count']) { return [int]($b['count'] - $a['count']) }
+                $ka = 'None'; if ($null -ne $a['key']) { $ka = [string]$a['key'] }
+                $kb = 'None'; if ($null -ne $b['key']) { $kb = [string]$b['key'] }
+                return [string]::CompareOrdinal($ka, $kb)
+            })
+        $note = 'byType is computed over the returned rows.'
+        if ($page.Truncated) {
+            # Exact per-type counts, one count-only query per type seen.
+            try {
+                foreach ($g in $glist) {
+                    $g['count'] = Get-SnappableCount $Client @{ objectState = @('ACTIVE'); protectionStatus = @('Protected'); objectType = @($g['key']) }
+                }
+                $note = 'Truncated: byType count is exact per type seen in the returned rows; lastSnapshotOldest and lastSnapshotNewest cover the returned rows only; types absent from them are not listed.'
+            }
+            catch { $note = 'Truncated: byType is over the returned rows only, counts are not exact.' }
+        }
+        return [ordered]@{
+            count      = $page.Count
+            returned   = $rows.Count
+            truncated  = $page.Truncated
+            cap        = $Cap
+            rows       = $rows.ToArray()
+            byType     = $glist.ToArray()
+            byTypeNote = $note
+        }
+    }
+    catch { return (Get-RcNotAssessed $_.Exception.Message) }
+}
+
+$script:QPlacementSlas = @'
+query PlacementSlas($after: String) {
+  slaDomains(after: $after, first: 200) {
+    count
+    nodes {
+      id
+      ... on GlobalSlaReply {
+        archivalSpecs {
+          archivalLocationToClusterMapping { cluster { id } location { name targetType } }
+        }
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+$script:QPlacement = @'
+query Placement($after: String) {
+  snappableConnection(
+    after: $after
+    first: 500
+    filter: {protectionStatus: [Protected], objectState: [ACTIVE]}
+  ) {
+    count
+    nodes {
+      id fid name objectType location lastSnapshot logicalBytes
+      localSnapshots localStorage replicaSnapshots replicaStorage
+      archiveSnapshots archiveStorage latestArchivalSnapshot archivalComplianceStatus
+      slaDomain { id name }
+      cluster { id name }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+$script:QPlacementCloudNative = @'
+query PlacementCloudNative($after: String) {
+  allArchivalPerObjectInfo(after: $after, first: 500, useCase: CLOUD_NATIVE, activeOnly: true) {
+    count
+    nodes { workloadFid archivalLocationName locationType isRcv storageTier storageUsage numActiveSnapshots latestArchivedSnapshotDate }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+$script:QPlacementTargets = @'
+query PlacementTargets($after: String) {
+  targets(after: $after, first: 200) { count nodes { id name targetType } pageInfo { hasNextPage endCursor } }
+}
+'@
+
+$script:QPlacementPerTarget = @'
+query PlacementPerTarget($input: UUID!, $after: String) {
+  archivalPerObjectInfo(input: $input, after: $after, first: 500) {
+    count
+    nodes { workloadFid archivalLocationName locationType isRcv storageTier storageUsage numActiveSnapshots latestArchivedSnapshotDate }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+$script:QPlacementNcd = @'
+query PlacementNcd($after: String) {
+  cloudDirectNasShares(after: $after, first: 200) {
+    count
+    nodes {
+      id name exportPath isRelic isArchived
+      effectiveSlaDomain { id name }
+      cloudDirectNasSystem { name }
+      targets { targets { name provider region tier archivalLocationId } }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+# Cloud Direct reports its own provider codes. rcvazs is RCV on Azure; s3 and azs are the customer's own AWS and Azure.
+$script:PlacementNcdProviders = @{ rcvazs = @('RCS_AZURE', $true); rcvs3 = @('RCV_AWS', $true); s3 = @('AWS', $false); azs = @('AZURE', $false); gcs = @('GOOGLE', $false) }
+
+# Same sets as collectors/placement.py. RSC reports RCV on Azure as RCS_AZURE.
+$script:PlacementRcvTypes = @('RCS_AZURE', 'RCV_AWS', 'RCV_GCP')
+$script:PlacementCloudTypes = @('AWS', 'AZURE', 'GOOGLE', 'GLACIER', 'AWS_SECRET_REGION_DCA', 'AWS_SECRET_REGION_LCK')
+
+function Get-PlacementClass($TargetType) {
+    if ($script:PlacementRcvTypes -contains [string]$TargetType) { return 'rcv' }
+    if ($script:PlacementCloudTypes -contains [string]$TargetType) { return 'cloud' }
+    return 'other'
+}
+
+function New-PlacementEntry($N, $Target) {
+    # archivalPerObjectInfo (per target) leaves the location fields empty, so the target being read supplies them.
+    $ltype = $N.locationType; if (-not $ltype -and $Target) { $ltype = $Target.targetType }
+    $name = $N.archivalLocationName; if (-not $name -and $Target) { $name = $Target.name }
+    $class = if ($N.isRcv -or ($script:PlacementRcvTypes -contains [string]$ltype)) { 'rcv' } else { Get-PlacementClass $ltype }
+    return [ordered]@{ name = $name; type = $ltype; class = $class; tier = $N.storageTier; bytes = $N.storageUsage
+        snapshots = $N.numActiveSnapshots; latest = $N.latestArchivedSnapshotDate }
+}
+
+function Add-PlacementActual($Actual, $Fid, $Entry) {
+    if (-not $Fid) { return }
+    $k = [string]$Fid
+    if (-not $Actual.ContainsKey($k)) { $Actual[$k] = New-Object System.Collections.Generic.List[object] }
+    $Actual[$k].Add($Entry)
+}
+
+function New-PlacementNcdEntry($T) {
+    $code = $T.provider; $rcv = $false
+    $key = ([string]$T.provider).ToLowerInvariant()
+    if ($script:PlacementNcdProviders.ContainsKey($key)) { $code = $script:PlacementNcdProviders[$key][0]; $rcv = $script:PlacementNcdProviders[$key][1] }
+    $class = if ($rcv) { 'rcv' } else { Get-PlacementClass $code }
+    return [ordered]@{ name = $T.name; type = $code; class = $class; tier = $T.tier; bytes = $null; snapshots = $null; latest = $null; region = $T.region }
+}
+
+function Get-PlacementDestination($Entries) {
+    $hasRcv = @($Entries | Where-Object { $_.class -eq 'rcv' }).Count -gt 0
+    $hasOwn = @($Entries | Where-Object { $_.class -ne 'rcv' }).Count -gt 0
+    if ($hasRcv -and $hasOwn) { return 'both' }
+    if ($hasRcv) { return 'rcv' }
+    if ($hasOwn) { return 'self-hosted' }
+    return 'none'
+}
+
+function Set-PlacementActual($Row, $Entries, [bool]$Unreadable) {
+    $list = @(); if ($Entries) { $list = @($Entries) }
+    $Row['actual'] = $list
+    if ($list.Count -gt 0) {
+        $Row['actualDestination'] = Get-PlacementDestination $list
+        $Row['archive'] = $Row['actualDestination']
+    }
+    elseif ($Unreadable) {
+        $Row['actualDestination'] = 'unknown'
+        $Row['archive'] = 'unknown (archive report could not be read)'
+    }
+    else {
+        $Row['actualDestination'] = 'none'
+        $Row['archive'] = if ($Row['archiveDestination'] -ne 'none') { 'configured, none archived' } else { 'none configured' }
+    }
+}
+
+# Where the data really landed. Three sources fail separately; a failure is recorded, never read as "none".
+function Read-PlacementActual($Client) {
+    $actual = @{}; $shares = New-Object System.Collections.Generic.List[object]; $errors = [ordered]@{}
+    try { foreach ($n in (Invoke-RscPaginate $Client $script:QPlacementCloudNative 'allArchivalPerObjectInfo')) { Add-PlacementActual $actual $n.workloadFid (New-PlacementEntry $n $null) } }
+    catch { $errors['cloudNative'] = [ordered]@{ error = ([string]$_.Exception.Message).Substring(0, [Math]::Min(200, ([string]$_.Exception.Message).Length)) } }
+    try {
+        $failed = New-Object System.Collections.Generic.List[object]
+        foreach ($t in (Invoke-RscPaginate $Client $script:QPlacementTargets 'targets')) {
+            $target = [ordered]@{ id = $t.id; name = $t.name; targetType = $t.targetType }
+            try { foreach ($n in (Invoke-RscPaginate $Client $script:QPlacementPerTarget 'archivalPerObjectInfo' @{ input = $t.id })) { Add-PlacementActual $actual $n.workloadFid (New-PlacementEntry $n $target) } }
+            catch { $failed.Add([ordered]@{ name = $target.name; type = $target.targetType; error = ([string]$_.Exception.Message).Substring(0, [Math]::Min(120, ([string]$_.Exception.Message).Length)) }) }
+        }
+        if ($failed.Count -gt 0) { $errors['dataCenter'] = [ordered]@{ partial = $true; unread = $failed.ToArray() } }
+    }
+    catch { $errors['dataCenter'] = [ordered]@{ error = ([string]$_.Exception.Message).Substring(0, [Math]::Min(200, ([string]$_.Exception.Message).Length)) } }
+    try {
+        foreach ($n in (Invoke-RscPaginate $Client $script:QPlacementNcd 'cloudDirectNasShares')) {
+            if ($n.isRelic -or $n.isArchived) { continue }
+            $sla = $null; if ($n.effectiveSlaDomain) { $sla = $n.effectiveSlaDomain.name }
+            $sys = $null; if ($n.cloudDirectNasSystem) { $sys = $n.cloudDirectNasSystem.name }
+            $ts = @(); if ($n.targets -and $n.targets.targets) { $ts = @($n.targets.targets | ForEach-Object { New-PlacementNcdEntry $_ }) }
+            $shares.Add([ordered]@{ fid = $n.id; name = $n.name; objectType = 'NAS_CLOUD_DIRECT_SHARE'; location = $n.exportPath
+                    clusterName = $sys; slaName = $sla; actual = $ts })
+        }
+    }
+    catch { $errors['nasCloudDirect'] = [ordered]@{ error = ([string]$_.Exception.Message).Substring(0, [Math]::Min(200, ([string]$_.Exception.Message).Length)) } }
+    return @{ Actual = $actual; Shares = $shares; Errors = $errors }
+}
+
+# Per-object placement: which brik holds each object, and whether its archive goes to RCV or to self-hosted storage.
+# Keep in step with collectors/placement.py.
+function Get-RcPlacement($Client, [int]$Cap = 50000) {
+    try {
+        $slaTargets = @{}
+        foreach ($s in (Invoke-RscPaginate $Client $script:QPlacementSlas 'slaDomains')) {
+            $list = New-Object System.Collections.Generic.List[object]
+            foreach ($a in @($s.archivalSpecs)) {
+                foreach ($m in @($a.archivalLocationToClusterMapping)) {
+                    if ($null -eq $m) { continue }
+                    $cid = $null; if ($m.cluster) { $cid = $m.cluster.id }
+                    $nm = $null; $tt = $null; if ($m.location) { $nm = $m.location.name; $tt = $m.location.targetType }
+                    $list.Add([ordered]@{ clusterId = $cid; name = $nm; type = $tt; class = (Get-PlacementClass $tt) })
+                }
+            }
+            $slaTargets[[string]$s.id] = $list.ToArray()
+        }
+        $page = Invoke-RscPaginateCapped $Client $script:QPlacement 'snappableConnection' $Cap
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($n in $page.Nodes) {
+            $cid = $null; $cname = 'unknown'
+            if ($n.cluster) { $cid = $n.cluster.id; if ($n.cluster.name) { $cname = $n.cluster.name } }
+            $sid = $null; $sname = $null
+            if ($n.slaDomain) { $sid = $n.slaDomain.id; $sname = $n.slaDomain.name }
+            # Targets mapped to another cluster do not apply to this copy. An unmapped cluster id counts as applicable.
+            $targets = @()
+            if ($null -ne $sid -and $slaTargets.ContainsKey([string]$sid)) {
+                $targets = @($slaTargets[[string]$sid] | Where-Object { $null -eq $_.clusterId -or $_.clusterId -eq $cid })
+            }
+            $hasRcv = @($targets | Where-Object { $_.class -eq 'rcv' }).Count -gt 0
+            $hasOwn = @($targets | Where-Object { $_.class -ne 'rcv' }).Count -gt 0
+            $dest = 'none'
+            if ($hasRcv -and $hasOwn) { $dest = 'both' } elseif ($hasRcv) { $dest = 'rcv' } elseif ($hasOwn) { $dest = 'self-hosted' }
+            $archived = ($n.archiveSnapshots -gt 0)
+            if ($dest -eq 'none') { $state = if ($archived) { 'none configured, archived' } else { 'none configured' } }
+            else { $state = if ($archived) { $dest } else { 'configured, none archived' } }
+            $fid = $n.fid; if (-not $fid) { $fid = $n.id }
+            $rows.Add([ordered]@{
+                    fid                    = $fid
+                    name                   = $n.name
+                    objectType             = $n.objectType
+                    location               = $n.location
+                    clusterName            = $cname
+                    slaName                = $sname
+                    localSnapshots         = $n.localSnapshots
+                    localBytes             = $n.localStorage
+                    replicaSnapshots       = $n.replicaSnapshots
+                    replicaBytes           = $n.replicaStorage
+                    archiveDestination     = $dest
+                    archiveTargets         = @($targets | ForEach-Object { [ordered]@{ name = $_.name; type = $_.type; class = $_.class } })
+                    archiveSnapshots       = $n.archiveSnapshots
+                    archiveBytes           = $n.archiveStorage
+                    latestArchivalSnapshot = $n.latestArchivalSnapshot
+                    archivalCompliance     = $n.archivalComplianceStatus
+                    archive                = $state
+                    lastSnapshot           = $n.lastSnapshot
+                    logicalBytes           = $n.logicalBytes
+                })
+        }
+        $read = Read-PlacementActual $Client
+        $unreadable = [bool]($read.Errors.Contains('cloudNative') -or $read.Errors.Contains('dataCenter'))
+        $byShare = @{}; foreach ($sh in $read.Shares) { $byShare[[string]$sh['fid']] = $sh }
+        $rowFids = New-Object System.Collections.Generic.HashSet[string]
+        foreach ($r in $rows) {
+            $fk = [string]$r['fid']; [void]$rowFids.Add($fk)
+            # A Cloud Direct export is both a snappable and a share. The share carries its targets, so it answers for the row.
+            if ($byShare.ContainsKey($fk) -and @($byShare[$fk]['actual']).Count -gt 0) {
+                foreach ($e in $byShare[$fk]['actual']) { Add-PlacementActual $read.Actual $fk $e }
+            }
+            $entries = $null; if ($read.Actual.ContainsKey($fk)) { $entries = $read.Actual[$fk].ToArray() }
+            Set-PlacementActual $r $entries ($unreadable -and ([long]$r['archiveSnapshots'] -gt 0))
+        }
+        $shareRows = New-Object System.Collections.Generic.List[object]
+        foreach ($sh in $read.Shares) {
+            if ($rowFids.Contains([string]$sh['fid'])) { continue }
+            $sh['archiveDestination'] = 'none'
+            Set-PlacementActual $sh $sh['actual'] ([bool]$read.Errors.Contains('nasCloudDirect'))
+            $shareRows.Add($sh)
+        }
+        $byState = [ordered]@{}; $byBrik = [ordered]@{}
+        foreach ($r in $rows) {
+            $k = [string]$r['archive']
+            if (-not $byState.Contains($k)) { $byState[$k] = [ordered]@{ key = $k; objects = 0; archiveBytes = 0 } }
+            $byState[$k]['objects'] += 1; $byState[$k]['archiveBytes'] += [long]($r['archiveBytes'])
+            $b = [string]$r['clusterName']
+            if (-not $byBrik.Contains($b)) { $byBrik[$b] = [ordered]@{ key = $b; objects = 0; localBytes = 0 } }
+            $byBrik[$b]['objects'] += 1; $byBrik[$b]['localBytes'] += [long]($r['localBytes'])
+        }
+        $order = { param($a, $b) if ($a['objects'] -ne $b['objects']) { return [int]($b['objects'] - $a['objects']) }; return [string]::CompareOrdinal([string]$a['key'], [string]$b['key']) }
+        $sl = New-Object System.Collections.Generic.List[object]; foreach ($g in $byState.Values) { $sl.Add($g) }; $sl.Sort([Comparison[object]]$order)
+        $bl = New-Object System.Collections.Generic.List[object]; foreach ($g in $byBrik.Values) { $bl.Add($g) }; $bl.Sort([Comparison[object]]$order)
+        return [ordered]@{
+            count     = $page.Count
+            returned  = $rows.Count
+            truncated = $page.Truncated
+            cap       = $Cap
+            rows      = $rows.ToArray()
+            byArchive = $sl.ToArray()
+            byBrik    = $bl.ToArray()
+            ncdShares = $shareRows.ToArray()
+            actualErrors = $read.Errors
+            note      = 'Summaries cover the returned snappable rows. One row per object per reporting cluster. ncdShares are NAS Cloud Direct shares, which are not snappables.'
+        }
+    }
+    catch { return (Get-RcNotAssessed $_.Exception.Message) }
+}
+
+$script:QAdDomains = @'
+query AdDomains($after: String) {
+  activeDirectoryDomains(after: $after, first: 500) {
+    count
+    nodes { id domainName isArchived effectiveSlaDomain { id name } }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+$script:QAdDomainControllers = @'
+query AdDomainControllers($after: String) {
+  activeDirectoryDomainControllers(after: $after, first: 500) {
+    count
+    nodes { id hostname isRelic effectiveSlaDomain { id name } newestSnapshot { date } }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+$script:QEntraDirectories = @'
+query EntraDirectories($after: String) {
+  azureAdDirectories(after: $after, first: 500) {
+    count
+    nodes { id domainName isRelic isIntuneEnabled effectiveSlaDomain { id name } latestSnapshotTime }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+function Get-RcDirectory($Client) {
+    $domainsQ = $script:QAdDomains
+    $dcsQ = $script:QAdDomainControllers
+    $entraQ = $script:QEntraDirectories
+    $oktaQ = @'
+query OktaTenants($after: String) {
+  snappableConnection(
+    after: $after
+    first: 100
+    filter: {objectType: [OKTA_TENANT], objectState: [ACTIVE]}
+  ) {
+    count
+    nodes { id fid name protectionStatus lastSnapshot slaDomain { name } }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+    $cap = 5000
+    $slaNameOf = { param($n) $s = $n.effectiveSlaDomain; if ($s) { $s.name } else { $null } }
+
+    # One identity source failing must not hide the others.
+    $out = [ordered]@{}
+    try {
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($n in (Invoke-RscPaginateCapped $Client $domainsQ 'activeDirectoryDomains' $cap).Nodes) {
+            if ($n.isArchived) { continue }
+            $rows.Add([ordered]@{ id = $n.id; name = $n.domainName; protected = (Test-ProtectedSla $n.effectiveSlaDomain)
+                    slaName = (& $slaNameOf $n); lastSnapshot = $null })
+        }
+        $out['domains'] = $rows.ToArray()
+    }
+    catch { $out['domains'] = Get-RcNotAssessed $_.Exception.Message }
+    try {
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($n in (Invoke-RscPaginateCapped $Client $dcsQ 'activeDirectoryDomainControllers' $cap).Nodes) {
+            if ($n.isRelic) { continue }
+            $snap = $null
+            if ($n.newestSnapshot) { $snap = $n.newestSnapshot.date }
+            $rows.Add([ordered]@{ id = $n.id; name = $n.hostname; protected = (Test-ProtectedSla $n.effectiveSlaDomain)
+                    slaName = (& $slaNameOf $n); lastSnapshot = $snap })
+        }
+        $out['domainControllers'] = $rows.ToArray()
+    }
+    catch { $out['domainControllers'] = Get-RcNotAssessed $_.Exception.Message }
+    if ((Test-IsMap $out['domains']) -and (Test-IsMap $out['domainControllers'])) {
+        $ad = Get-RcNotAssessed 'both AD queries failed'
+    }
+    else { $ad = $out }
+
+    try {
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($n in (Invoke-RscPaginateCapped $Client $entraQ 'azureAdDirectories' $cap).Nodes) {
+            if ($n.isRelic) { continue }
+            $rows.Add([ordered]@{ id = $n.id; name = $n.domainName; protected = (Test-ProtectedSla $n.effectiveSlaDomain)
+                    slaName = (& $slaNameOf $n); lastSnapshot = $n.latestSnapshotTime; intuneEnabled = [bool]$n.isIntuneEnabled })
+        }
+        $entra = [ordered]@{ directories = $rows.ToArray() }
+    }
+    catch { $entra = Get-RcNotAssessed $_.Exception.Message }
+
+    try {
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($n in (Invoke-RscPaginateCapped $Client $oktaQ 'snappableConnection' $cap).Nodes) {
+            $id = $n.fid; if (-not $id) { $id = $n.id }
+            $sn = $null
+            if ($n.slaDomain) { $sn = $n.slaDomain.name }
+            $rows.Add([ordered]@{ id = $id; name = $n.name; protected = ($n.protectionStatus -eq 'Protected')
+                    slaName = $sn; lastSnapshot = $n.lastSnapshot })
+        }
+        $okta = [ordered]@{ tenants = $rows.ToArray() }
+    }
+    catch { $okta = Get-RcNotAssessed $_.Exception.Message }
+
+    $parts = [ordered]@{ ad = $ad; entra = $entra; okta = $okta }
+    $allBad = $true
+    foreach ($p in $parts.Values) { if (-not (Test-RcNotAssessed $p)) { $allBad = $false } }
+    if ($allBad) {
+        $msgs = @($parts.Values | ForEach-Object { $_['error'] })
+        return (Get-RcNotAssessed ('every directory query failed: ' + ($msgs -join '; ')))
+    }
+    return $parts
+}
+
+$script:QM365Orgs = @'
+query M365Orgs($after: String) {
+  o365Orgs(after: $after, first: 100) {
+    count
+    nodes {
+      id name unprotectedUsersCount
+      effectiveSlaDomain { id name }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+$script:QM365Mvc = @'
+query Mvc($orgId: UUID!) {
+  m365Mvc(orgId: $orgId, first: 1) { count }
+}
+'@
+$script:QDevOpsSummary = @'
+query DevOpsSummary($t: ManagedObjectType!) {
+  devOpsProtectedObjectCountSummary(objectType: $t) { protectedCount totalCount }
+}
+'@
+
+function Get-RcSaas($Client) {
+    $orgsQ = $script:QM365Orgs
+    $mvcQ = $script:QM365Mvc
+    $devopsQ = $script:QDevOpsSummary
+    $m365Types = 'O365Mailbox', 'O365Onedrive', 'O365SharePointDrive', 'O365SharePointList', 'O365Site', 'O365Teams',
+    'O365Calendar'
+    $gwsTypes = 'GOOGLE_WORKSPACE_USER_MAILBOX', 'GOOGLE_WORKSPACE_USER_DRIVE', 'GOOGLE_WORKSPACE_SHARED_DRIVE',
+    'GOOGLE_WORKSPACE_GROUPS_METADATA'
+
+    # One SaaS source failing must not hide the others.
+    try {
+        $orgs = New-Object System.Collections.Generic.List[object]
+        $mvc = 0; $mvcOk = $true
+        foreach ($n in (Invoke-RscPaginateCapped $Client $orgsQ 'o365Orgs' 1000).Nodes) {
+            $slaOk = Test-ProtectedSla $n.effectiveSlaDomain
+            $orgs.Add([ordered]@{ id = $n.id; name = $n.name; protected = $slaOk; unprotectedUsers = $n.unprotectedUsersCount })
+            try { $mvc += (Invoke-RscQuery $Client $mvcQ @{ orgId = $n.id }).m365Mvc.count }
+            catch { $mvcOk = $false }
+        }
+        # O365Org.workloadSummary needs a required workloadTypes argument and failed live (2026-11-11 pilot), so the
+        # per-workload split comes from snappable counts. Keep in step with collectors/saas.py.
+        $wlRows = New-Object System.Collections.Generic.List[object]
+        if ($orgs.Count -gt 0) {
+            foreach ($t in $m365Types) {
+                $tn = Get-SnappableCount $Client @{ objectState = @('ACTIVE'); objectType = @($t) }
+                $tp = Get-SnappableCount $Client @{ objectState = @('ACTIVE'); objectType = @($t); protectionStatus = @('Protected') }
+                if ($tn) { $wlRows.Add([ordered]@{ key = $t; protected = $tp; unprotected = [Math]::Max($tn - $tp, 0) }) }
+            }
+        }
+        $mvcOut = $null
+        if ($mvcOk) { $mvcOut = $mvc }
+        $m365 = [ordered]@{ orgs = $orgs.ToArray(); byWorkload = $wlRows.ToArray(); mvcProfiles = $mvcOut }
+        if (-not $mvcOk) { $m365['mvcNote'] = 'm365Mvc failed for at least one org; count not reported' }
+    }
+    catch { $m365 = Get-RcNotAssessed $_.Exception.Message }
+
+    try {
+        $byType = New-Object System.Collections.Generic.List[object]
+        $total = 0; $prot = 0
+        foreach ($t in $gwsTypes) {
+            $n = Get-SnappableCount $Client @{ objectState = @('ACTIVE'); objectType = @($t) }
+            $p = Get-SnappableCount $Client @{ objectState = @('ACTIVE'); objectType = @($t); protectionStatus = @('Protected') }
+            $byType.Add([ordered]@{ key = $t; objects = $n; protected = $p })
+            $total += $n; $prot += $p
+        }
+        $gws = [ordered]@{ objects = $total; protected = $prot; byType = $byType.ToArray() }
+    }
+    catch { $gws = Get-RcNotAssessed $_.Exception.Message }
+
+    $devops = {
+        param($otype)
+        try {
+            $s = (Invoke-RscQuery $Client $devopsQ @{ t = $otype }).devOpsProtectedObjectCountSummary
+            return [ordered]@{ repos = $s.totalCount; protected = $s.protectedCount; source = 'devOpsProtectedObjectCountSummary' }
+        }
+        catch {
+            $flt = @{ objectState = @('ACTIVE'); objectType = @($otype) }
+            $pf = @{ objectState = @('ACTIVE'); objectType = @($otype); protectionStatus = @('Protected') }
+            $all = Get-SnappableCount $Client $flt
+            return [ordered]@{ repos = $all; protected = (Get-SnappableCount $Client $pf); source = 'snappableConnection' }
+        }
+    }
+    try { $github = & $devops 'GITHUB_REPOSITORY' } catch { $github = Get-RcNotAssessed $_.Exception.Message }
+    try { $ado = & $devops 'AZURE_DEVOPS_REPOSITORY' } catch { $ado = Get-RcNotAssessed $_.Exception.Message }
+
+    $parts = [ordered]@{ m365 = $m365; gws = $gws; github = $github; ado = $ado }
+    $allBad = $true
+    foreach ($p in $parts.Values) { if (-not (Test-RcNotAssessed $p)) { $allBad = $false } }
+    if ($allBad) {
+        $msgs = @($parts.Values | ForEach-Object { $_['error'] })
+        return (Get-RcNotAssessed ('every SaaS query failed: ' + ($msgs -join '; ')))
+    }
+    return $parts
+}
+
+function New-LicCap([string]$Entitled = 'unknown', [string]$Source = 'no_licence_record') {
+    return [ordered]@{ entitled = $Entitled; source = $Source }
+}
+
+$script:QM365License = @'
+query {
+  m365LicenseEntitlement { usersEntitled capacityEntitledInBytes }
+}
+'@
+$script:QRcvEntitlements = @'
+query {
+  allRcvAccountEntitlements {
+    entitlements { orderNumber entitlement { tier capacity isReplaced expirationDate } }
+  }
+}
+'@
+
+function Get-RcLicensing($Client) {
+    $licensedQ = @'
+query {
+  allLicensedProducts {
+    clusterProducts { product numClusters purchasedCapacityBytes registeredCapacityBytes nextExpiringTime }
+  }
+}
+'@
+    $m365Q = $script:QM365License
+    $rcvQ = $script:QRcvEntitlements
+    $caps = 'identity_recovery', 'orchestrated_recovery', 'anomaly', 'monitoring', 'hunting', 'sdd', 'm365', 'devops', 'rcv'
+    $tierOrder = 'ARCHIVE', 'BACKUP', 'RECOVERY'  # lowest to highest
+
+    $capMap = [ordered]@{}
+    foreach ($c in $caps) { $capMap[$c] = New-LicCap }
+    $out = [ordered]@{ capabilities = $capMap; rcvTier = $null }
+    $errors = New-Object System.Collections.Generic.List[string]
+
+    try {
+        $rows = Get-List (Invoke-RscQuery $Client $rcvQ).allRcvAccountEntitlements.entitlements
+        $live = @($rows | Where-Object { $_.entitlement -and -not $_.entitlement.isReplaced } | ForEach-Object { $_.entitlement })
+        $best = -1
+        foreach ($e in $live) { $i = [array]::IndexOf($tierOrder, [string]$e.tier); if ($i -gt $best) { $best = $i } }
+        if ($live.Count -gt 0) { $capMap['rcv'] = New-LicCap 'yes' 'allRcvAccountEntitlements' }
+        else { $capMap['rcv'] = New-LicCap 'unknown' 'allRcvAccountEntitlements:empty' }
+        if ($best -ge 0) { $out['rcvTier'] = $tierOrder[$best] }
+    }
+    catch { $t = Get-Str $_.Exception.Message; $errors.Add('rcv: ' + $t.Substring(0, [Math]::Min(150, $t.Length))) }
+    try {
+        $r = (Invoke-RscQuery $Client $m365Q).m365LicenseEntitlement
+        $users = $null; $bytes = $null
+        if ($r) { $users = $r.usersEntitled; $bytes = $r.capacityEntitledInBytes }
+        if (($null -ne $users -and $users -gt 0) -or ($null -ne $bytes -and $bytes -gt 0)) { $capMap['m365'] = New-LicCap 'yes' 'm365LicenseEntitlement' }
+        else { $capMap['m365'] = New-LicCap 'unknown' 'm365LicenseEntitlement:zero_or_null' }
+    }
+    catch { $t = Get-Str $_.Exception.Message; $errors.Add('m365: ' + $t.Substring(0, [Math]::Min(150, $t.Length))) }
+    try {
+        $rows = Get-List (Invoke-RscQuery $Client $licensedQ).allLicensedProducts.clusterProducts
+        $prods = New-Object System.Collections.Generic.List[object]
+        foreach ($r in $rows) {
+            $prods.Add([ordered]@{ product = $r.product; numClusters = $r.numClusters
+                    purchasedBytes = $r.purchasedCapacityBytes; expires = $r.nextExpiringTime })
+        }
+        $out['products'] = $prods.ToArray()
+    }
+    catch { $t = Get-Str $_.Exception.Message; $errors.Add('products: ' + $t.Substring(0, [Math]::Min(150, $t.Length))) }
+    if ($errors.Count -gt 0) {
+        $out['errors'] = $errors.ToArray()
+        if ($errors.Count -eq 3) {
+            $msg = $errors -join '; '
+            return [ordered]@{ error = $msg.Substring(0, [Math]::Min(300, $msg.Length)); notAssessed = $true }
+        }
+    }
+    return $out
+}
+
+# Python datetime.isoformat() for a UTC value: microseconds only when non-zero, +00:00 suffix.
+function Format-IsoPy([datetime]$T) {
+    $u = $T.ToUniversalTime()
+    $s = $u.ToString("yyyy-MM-dd'T'HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture)
+    $us = [int](($u.Ticks % 10000000) / 10)
+    if ($us -ne 0) { $s += '.' + $us.ToString('000000') }
+    return $s + '+00:00'
+}
+
+function ConvertTo-PyDate($Text) {
+    if ($null -eq $Text) { return $null }
+    $s = [string]$Text
+    if ($s.StartsWith($script:DateMark)) { $s = $s.Substring($script:DateMark.Length) }
+    $d = [datetime]::MinValue
+    $styles = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([datetime]::TryParse($s, [Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$d)) { return $d }
+    return $null
+}
+
+$script:RecoveryEventTypes = @('RECOVERY', 'LOCAL_RECOVERY', 'ISOLATED_RECOVERY', 'BULK_RECOVERY', 'SCHEDULE_RECOVERY', 'FAILOVER', 'TEST_FAILOVER')
+$script:QRestoreSeries = @'
+query Restores($after: String, $first: Int, $types: [EventType!], $since: DateTime) {
+  activitySeriesConnection(after: $after, first: $first, sortBy: START_TIME, sortOrder: DESC,
+                           filters: {lastActivityType: $types, startTimeGt: $since}) {
+    count
+    nodes { fid objectType lastActivityType lastActivityStatus startTime lastUpdated }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+
+function Get-RcRestores($Client) {
+    $windowDays = 365
+    $pageSize = 200
+    $maxPages = 50  # 10,000 series; truncated is reported when the cap is hit
+    $recoveryTypes = $script:RecoveryEventTypes
+    $success = @('Success', 'TaskSuccess')
+    $failure = @('Failure', 'TaskFailure')
+    $seriesQ = $script:QRestoreSeries
+    try {
+        $now = [datetime]::UtcNow
+        $since = Get-IsoUtc ($now.AddDays(-$windowDays))
+        $nodes = New-Object System.Collections.Generic.List[object]
+        $after = $null; $truncated = $false
+        for ($page = 0; $page -lt $maxPages; $page++) {
+            $conn = (Invoke-RscQuery $Client $seriesQ @{ after = $after; first = $pageSize; types = $recoveryTypes; since = $since }).activitySeriesConnection
+            foreach ($n in @($conn.nodes)) { if ($null -ne $n) { $nodes.Add($n) } }
+            if (-not $conn.pageInfo.hasNextPage) { break }
+            $after = $conn.pageInfo.endCursor
+            if ($page -eq $maxPages - 1) { $truncated = $true }
+        }
+        $d30 = $now.AddDays(-30); $d90 = $now.AddDays(-90); $d365 = $now.AddDays(-365)
+        $c30 = 0; $c90 = 0; $c365 = 0
+        $byType = @{}; $byObj = @{}
+        foreach ($n in $nodes) {
+            $t = ConvertTo-PyDate $n.startTime
+            if ($null -eq $t) { $t = ConvertTo-PyDate $n.lastUpdated }
+            if ($null -eq $t) { continue }
+            if ($t -ge $d30) { $c30++ }
+            if ($t -ge $d90) { $c90++ }
+            if ($t -ge $d365) { $c365++ }
+            $ot = $n.objectType; if (-not $ot) { $ot = 'UNKNOWN' }
+            if (-not $byType.ContainsKey($ot)) { $byType[$ot] = @{ lastSuccess = $null; lastFailure = $null } }
+            $row = $byType[$ot]
+            $iso = Format-IsoPy $t
+            $st = $n.lastActivityStatus
+            if ($success -contains $st) {
+                if (-not $row.lastSuccess -or [string]::CompareOrdinal($iso, $row.lastSuccess) -gt 0) { $row.lastSuccess = $iso }
+                $fid = $n.fid
+                if ($fid -and (-not $byObj.ContainsKey($fid) -or [string]::CompareOrdinal($iso, $byObj[$fid]) -gt 0)) { $byObj[$fid] = $iso }
+            }
+            elseif ($failure -contains $st) {
+                if (-not $row.lastFailure -or [string]::CompareOrdinal($iso, $row.lastFailure) -gt 0) { $row.lastFailure = $iso }
+            }
+        }
+        $typeRows = New-Object System.Collections.Generic.List[object]
+        foreach ($k in (Get-SortedOrdinal @($byType.Keys))) {
+            $typeRows.Add([ordered]@{ key = $k; lastSuccess = $byType[$k].lastSuccess; lastFailure = $byType[$k].lastFailure })
+        }
+        $objRows = New-Object System.Collections.Generic.List[object]
+        foreach ($k in (Get-SortedOrdinal @($byObj.Keys))) { $objRows.Add([ordered]@{ fid = $k; lastSuccess = $byObj[$k] }) }
+        return [ordered]@{
+            window_days = $windowDays
+            counts      = [ordered]@{ d30 = $c30; d90 = $c90; d365 = $c365 }
+            byType      = $typeRows.ToArray()
+            byObject    = $objRows.ToArray()
+            truncated   = $truncated
+        }
+    }
+    catch {
+        $m = Get-Str $_.Exception.Message
+        return [ordered]@{ error = $m.Substring(0, [Math]::Min(300, $m.Length)); notAssessed = $true }
+    }
+}
+
 $script:Collectors = [ordered]@{
     identity  = { param($c) Get-RcIdentity $c }
     mfa       = { param($c) Get-RcMfa $c }
@@ -1313,6 +2145,12 @@ $script:Collectors = [ordered]@{
     recovery  = { param($c) Get-RcRecovery $c }
     offsite   = { param($c) Get-RcOffsite $c }
     archive   = { param($c) Get-RcArchive $c }
+    placement = { param($c) Get-RcPlacement $c }
+    protected = { param($c) Get-RcProtected $c }
+    directory = { param($c) Get-RcDirectory $c }
+    saas      = { param($c) Get-RcSaas $c }
+    licensing = { param($c) Get-RcLicensing $c }
+    restores  = { param($c) Get-RcRestores $c }
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1362,6 +2200,10 @@ function Hide-ErrorText($Node) {
     if ($Node -is [System.Array]) { foreach ($v in $Node) { Hide-ErrorText $v }; return }
     if (-not (Test-IsMap $Node)) { return }
     if (Test-Prop $Node 'error') { Set-Prop $Node 'error' 'withheld by redaction' }
+    $messages = Get-Prop $Node 'errors'
+    if ($messages -is [Array]) {
+        Set-Prop $Node 'errors' @($messages | ForEach-Object { 'withheld by redaction' })
+    }
     foreach ($n in (Get-PropNames $Node)) { Hide-ErrorText (Get-Prop $Node $n) }
 }
 
@@ -1453,7 +2295,11 @@ function Protect-Bundle($Bundle) {
     }
 
     # Recovery plans: names identify applications and business units.
-    foreach ($p in (Get-List (Get-Prop (& $sect 'recovery') 'plans'))) { Protect-Field $ps $p 'name' 'plan' }
+    # Plan ids are RSC object ids; nothing joins on them outside this section, so they take the plan kind too.
+    foreach ($p in (Get-List (Get-Prop (& $sect 'recovery') 'plans'))) {
+        Protect-Field $ps $p 'name' 'plan'
+        if (Test-Prop $p 'id') { Protect-Field $ps $p 'id' 'plan' }
+    }
 
     # Clusters
     foreach ($c in (Get-List (Get-Prop (& $sect 'clusters') 'clusters'))) {
@@ -1474,6 +2320,8 @@ function Protect-Bundle($Bundle) {
         foreach ($t in (Get-List (Get-Prop $un $pair[0]))) { Protect-Field $ps $t 'key' $pair[1] }
     }
     $env = Get-Prop $inv 'vmEnvironment'; if ($null -eq $env) { $env = [ordered]@{} }
+    # SLA ids: same kind as sla.slas[].id so one SLA keeps one pseudonym.
+    foreach ($t in (Get-List (Get-Prop $env 'slaIdCounts'))) { Protect-Field $ps $t 'key' 'sla' }
     foreach ($t in (Get-List (Get-Prop $env 'matchedText'))) { Protect-Field $ps $t 'key' 'obj' }
     foreach ($v in (Get-List (Get-Prop $env 'unprotectedNonProd'))) {
         Protect-Field $ps $v 'name' 'obj'
@@ -1507,9 +2355,79 @@ function Protect-Bundle($Bundle) {
     $wh = Get-Prop (& $sect 'detection') 'webhooks'
     if (Test-IsMap $wh) { Remove-Prop $wh 'items' }
 
+    # Restart estate sections (protected, directory, saas). Same kinds as the sections above so one real name keeps
+    # one pseudonym everywhere. Keep in step with redact.py _redact_estate.
+    foreach ($r in (Get-List (Get-Prop (& $sect 'protected') 'rows'))) {
+        Protect-Field $ps $r 'fid' 'obj'
+        Protect-Field $ps $r 'name' 'obj'
+        Protect-Field $ps $r 'clusterName' 'cluster'
+        Protect-Field $ps $r 'slaName' 'sla'
+    }
+    # Per-object placement: same kinds as protected.rows so a row keeps its join once redacted. Locations are inventory
+    # paths. Keep in step with redact.py _redact_estate.
+    foreach ($r in (Get-List (Get-Prop (& $sect 'placement') 'rows'))) {
+        Protect-Field $ps $r 'fid' 'obj'
+        Protect-Field $ps $r 'name' 'obj'
+        Protect-Field $ps $r 'location' 'loc'
+        Protect-Field $ps $r 'clusterName' 'cluster'
+        Protect-Field $ps $r 'slaName' 'sla'
+        # Two separate loops, not one over a joined array: @a + @b can put a null in the pipeline, and Protect-Field
+        # cannot take one.
+        foreach ($listName in @('archiveTargets', 'actual')) {
+            foreach ($t in (Get-List (Get-Prop $r $listName))) {
+                if ($null -eq $t) { continue }
+                Protect-Field $ps $t 'name' 'archive'
+                if (Get-Prop $t 'region') { Protect-Field $ps $t 'region' 'region' }
+            }
+        }
+    }
+    foreach ($g in (Get-List (Get-Prop (& $sect 'placement') 'byBrik'))) { Protect-Field $ps $g 'key' 'cluster' }
+    # Cloud Direct shares: names, export paths and the NAS system are customer data.
+    foreach ($r in (Get-List (Get-Prop (& $sect 'placement') 'ncdShares'))) {
+        Protect-Field $ps $r 'fid' 'obj'
+        Protect-Field $ps $r 'name' 'obj'
+        Protect-Field $ps $r 'location' 'loc'
+        Protect-Field $ps $r 'clusterName' 'cluster'
+        Protect-Field $ps $r 'slaName' 'sla'
+        foreach ($t in (Get-List (Get-Prop $r 'actual'))) {
+            Protect-Field $ps $t 'name' 'archive'
+            if (Get-Prop $t 'region') { Protect-Field $ps $t 'region' 'region' }
+        }
+    }
+    # A target RSC could not read is named in actualErrors. Those names identify locations.
+    $ae = Get-Prop (& $sect 'placement') 'actualErrors'
+    if (Test-IsMap $ae) {
+        foreach ($k in @($ae.Keys)) {
+            foreach ($u in (Get-List (Get-Prop $ae[$k] 'unread'))) {
+                Protect-Field $ps $u 'name' 'archive'
+                Set-Prop $u 'error' 'withheld by redaction'
+            }
+        }
+    }
+    # Per-object restores: same object id as protected.rows[].fid, so the same kind keeps the join. Keep in step with
+    # redact.py _redact_estate.
+    foreach ($r in (Get-List (Get-Prop (& $sect 'restores') 'byObject'))) { Protect-Field $ps $r 'fid' 'obj' }
+    $protectItems = {
+        param($lst, [string]$kind)
+        if ($lst -is [array]) {
+            foreach ($i in $lst) {
+                Protect-Field $ps $i 'id' $kind
+                Protect-Field $ps $i 'name' $kind
+                if (Get-Prop $i 'slaName') { Protect-Field $ps $i 'slaName' 'sla' }
+            }
+        }
+    }
+    $dirSec = & $sect 'directory'
+    $adSec = Get-Prop $dirSec 'ad'
+    & $protectItems (Get-Prop $adSec 'domains') 'dir'
+    & $protectItems (Get-Prop $adSec 'domainControllers') 'obj'
+    & $protectItems (Get-Prop (Get-Prop $dirSec 'entra') 'directories') 'dir'
+    & $protectItems (Get-Prop (Get-Prop $dirSec 'okta') 'tenants') 'dir'
+    & $protectItems (Get-Prop (Get-Prop (& $sect 'saas') 'm365') 'orgs') 'org'
+
     # Error stubs can echo ids or hostnames from the API; keep the shape, drop the text.
     foreach ($name in (Get-PropNames $Bundle.status)) {
-        if ((Get-Prop $Bundle.status $name) -ne 'ok') { Set-Prop $Bundle.status $name 'error (detail withheld by redaction)' }
+        if ((Get-Prop $Bundle.status $name) -notin @('ok', 'partial')) { Set-Prop $Bundle.status $name 'error (detail withheld by redaction)' }
     }
     Hide-ErrorText $d
     Set-Prop $Bundle 'redacted' $true
@@ -1525,17 +2443,263 @@ function Protect-Bundle($Bundle) {
 }
 
 # ---------------------------------------------------------------------------------------------------------------
+# Restart readiness interview (port of interview/schema.py). The question bank is the shared interview/questions.json,
+# never duplicated here. Error text never echoes free-text cells: only ids, statuses and row numbers.
+# ---------------------------------------------------------------------------------------------------------------
+
+$script:InterviewColumns = @('service_id', 'service', 'condition_no', 'question', 'status', 'tested_rto_hours',
+    'last_tested', 'owner_role', 'evidence_note', 'not_applicable', 'runs', 'critical', 'independent_copy', 'last_restore')
+$script:DeclaredFields = @('runs', 'critical', 'independent_copy', 'last_restore')
+# Old status -> declared answers (D6). in_scope reads as runs plus critical. Keep in step with interview/schema.py.
+$script:StatusToDeclared = @{ in_scope = @('yes', 'yes'); out_of_scope = @('yes', 'no'); not_applicable = @('no', 'unknown'); not_discussed = @('unknown', 'unknown') }
+$script:ScopeStatuses = @('in_scope', 'out_of_scope', 'not_discussed')
+$script:WorkloadStatuses = @('in_scope', 'out_of_scope', 'not_applicable', 'not_discussed')
+
+function Get-InterviewBank {
+    $path = Join-Path $PSScriptRoot 'interview/questions.json'
+    return ((Get-Content -LiteralPath $path -Raw -Encoding UTF8) | ConvertFrom-Json)
+}
+
+# The workload catalog is the single source for W rows (interview/workloads.json). Ids must be unique and must not
+# collide with any bank id once prefixed with W.
+function Get-WorkloadCatalog($Bank = $null) {
+    $path = Join-Path $PSScriptRoot 'interview/workloads.json'
+    $cat = ((Get-Content -LiteralPath $path -Raw -Encoding UTF8) | ConvertFrom-Json)
+    if ($null -ne $Bank) {
+        $taken = New-Object System.Collections.Generic.HashSet[string]
+        foreach ($x in @($Bank.scope)) {
+            if ($null -ne $x) { [void]$taken.Add([string]$x.id) }
+        }
+        $seen = New-Object System.Collections.Generic.HashSet[string]
+        foreach ($w in @($cat.workloads)) {
+            $wid = [string]$w.id
+            if (-not $wid.Trim() -or $wid -ne $wid.Trim()) { throw "workload id is empty or has stray whitespace" }
+            if (-not $seen.Add($wid)) { throw "duplicate workload id $wid" }
+            if ($taken.Contains('W.' + $wid)) { throw "workload id $wid collides with another item" }
+        }
+    }
+    return $cat
+}
+
+function ConvertTo-CsvField([string]$Value) {
+    if ($Value -match '[",\r\n]') { return '"' + $Value.Replace('"', '""') + '"' }
+    return $Value
+}
+
+# One template row: the ten original cells, then runs, critical, independent_copy, last_restore.
+function Get-TemplateRowLine([string]$Id, [string]$Service, [string]$Question, $Carry) {
+    $c = @{ status = ''; owner_role = ''; evidence_note = ''; runs = ''; critical = ''; independent_copy = ''; last_restore = '' }
+    if ($null -ne $Carry -and $Carry.ContainsKey($Id)) { foreach ($k in @($Carry[$Id].Keys)) { $c[$k] = $Carry[$Id][$k] } }
+    $cells = @((ConvertTo-CsvField $Id), (ConvertTo-CsvField $Service), '1', (ConvertTo-CsvField $Question),
+        (ConvertTo-CsvField $c.status), '', '', (ConvertTo-CsvField $c.owner_role), (ConvertTo-CsvField $c.evidence_note), '',
+        (ConvertTo-CsvField $c.runs), (ConvertTo-CsvField $c.critical), (ConvertTo-CsvField $c.independent_copy),
+        (ConvertTo-CsvField $c.last_restore))
+    return ($cells -join ',')
+}
+
+function Add-WorkloadTemplateRows($Lines, $Catalog, $Carry) {
+    foreach ($w in @($Catalog.workloads)) {
+        $name = [string]$w.name
+        $q = "Do you run ${name}? If so, is it critical to restart, is it protected independently of production, and when did you last restore it?"
+        $Lines.Add((Get-TemplateRowLine ('W.' + [string]$w.id) ('Workload: ' + $name) $q $Carry))
+    }
+}
+
+function Write-CsvLines($Lines, [string]$Path) {
+    # UTF-8 with BOM and CRLF line ends, as Python's csv writer does, so Excel opens it cleanly.
+    $crlf = [string][char]13 + [string][char]10
+    [IO.File]::WriteAllText($Path, (($Lines -join $crlf) + $crlf), (New-Object Text.UTF8Encoding($true)))
+}
+
+# Scope and workload answers from a scoping CSV, validated, keyed by service_id. Errors name rows and ids only.
+function Read-ScopingCarry([string]$CsvPath, $Bank, $Catalog) {
+    $scopeIds = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($sc in @($Bank.scope)) { if ($null -ne $sc) { [void]$scopeIds.Add([string]$sc.id) } }
+    $wlIds = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($w in @($Catalog.workloads)) { [void]$wlIds.Add('W.' + [string]$w.id) }
+    $carry = @{}
+    $rownum = 1
+    foreach ($row in @(Import-Csv -LiteralPath $CsvPath -Encoding UTF8)) {
+        $rownum++
+        $sid = (Get-Str $row.service_id).Trim()
+        if ($scopeIds.Contains($sid)) { [void](Get-ScopeStatus $row.status $rownum) }
+        elseif ($wlIds.Contains($sid)) { [void](Get-WorkloadStatus $row.status $rownum) }
+        elseif ($sid.StartsWith('W.')) { throw "row ${rownum}: unknown workload id $sid" }
+        else { continue }
+        $declared = Get-DeclaredAnswers $row $rownum
+        $status = (Get-Str $row.status).Trim()
+        if (-not $status -and ((Get-Str $row.runs).Trim() -or (Get-Str $row.critical).Trim())) { $status = Get-StatusFromDeclared $declared }
+        $carry[$sid] = @{ status = $status; owner_role = (Get-Str $row.owner_role).Trim()
+                          evidence_note = (Get-Str $row.evidence_note).Trim()
+                          runs = (Get-Str $row.runs).Trim(); critical = (Get-Str $row.critical).Trim()
+                          independent_copy = (Get-Str $row.independent_copy).Trim(); last_restore = (Get-Str $row.last_restore).Trim() }
+    }
+    return $carry
+}
+
+function Get-YesNoUnknown($Raw, [string]$Field, [int]$RowNum) {
+    $v = (Get-Str $Raw).Trim().ToLowerInvariant()
+    if (-not $v) { return 'unknown' }
+    if (@('yes', 'no', 'unknown') -notcontains $v) { throw "row ${RowNum}: invalid $Field answer (must be one of yes, no, unknown)" }
+    return $v
+}
+
+function Get-LastRestore($Raw, [int]$RowNum) {
+    $v = (Get-Str $Raw).Trim().ToLowerInvariant()
+    if (-not $v) { return 'unknown' }
+    if (@('never', 'unknown') -contains $v) { return $v }
+    if ($v -match '^[0-9]{4}-[0-9]{2}$' -and [int]$v.Substring(5) -ge 1 -and [int]$v.Substring(5) -le 12) { return $v }
+    throw "row ${RowNum}: invalid last_restore answer (must be YYYY-MM, never or unknown)"
+}
+
+# One CSV row -> runs, critical, independent_copy, last_restore. Explicit columns win; an old status maps per D6.
+function Get-DeclaredAnswers($Row, [int]$RowNum) {
+    $out = [ordered]@{ runs = (Get-YesNoUnknown $Row.runs 'runs' $RowNum); critical = (Get-YesNoUnknown $Row.critical 'critical' $RowNum)
+        independent_copy = (Get-YesNoUnknown $Row.independent_copy 'independent_copy' $RowNum); last_restore = (Get-LastRestore $Row.last_restore $RowNum) }
+    $raw = (Get-Str $Row.status).Trim()
+    if ($raw) {
+        $m = $script:StatusToDeclared[(Get-WorkloadStatus $raw $RowNum)]
+        if ($out.runs -eq 'unknown') { $out.runs = $m[0] }
+        if ($out.critical -eq 'unknown') { $out.critical = $m[1] }
+    }
+    return $out
+}
+
+function Get-StatusFromDeclared($D) {
+    if ($D.runs -eq 'no') { return 'not_applicable' }
+    if ($D.runs -eq 'yes' -and $D.critical -eq 'yes') { return 'in_scope' }
+    if ($D.runs -eq 'yes' -and $D.critical -eq 'no') { return 'out_of_scope' }
+    return 'not_discussed'
+}
+
+function Write-ScopingTemplate([string]$Path, [string]$FromCsv = '') {
+    $bank = Get-InterviewBank
+    $catalog = Get-WorkloadCatalog $bank
+    $carry = $null
+    if ($FromCsv) { $carry = Read-ScopingCarry $FromCsv $bank $catalog }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add(($script:InterviewColumns -join ','))
+    foreach ($sc in @($bank.scope)) {
+        $id = [string]$sc.id
+        $lines.Add((Get-TemplateRowLine $id ('Scope: ' + (Get-Str $sc.group)) (Get-Str $sc.question) $carry))
+    }
+    Add-WorkloadTemplateRows $lines $catalog $carry
+    Write-CsvLines $lines $Path
+}
+
+# A blank scope answer is not_discussed, never in_scope: silence must not read as a decision.
+function Get-ScopeStatus($Raw, [int]$RowNum) {
+    $v = (Get-Str $Raw).Trim().ToLowerInvariant().Replace(' ', '_').Replace('-', '_')
+    if (-not $v) { return 'not_discussed' }
+    if ($script:ScopeStatuses -notcontains $v) {
+        throw "row ${RowNum}: invalid scope answer (must be one of $($script:ScopeStatuses -join ', '))"
+    }
+    return $v
+}
+
+# A blank workload answer is not_discussed, never in_scope. not_applicable here means "we do not have this".
+function Get-WorkloadStatus($Raw, [int]$RowNum) {
+    $v = (Get-Str $Raw).Trim().ToLowerInvariant().Replace(' ', '_').Replace('-', '_')
+    if (-not $v) { return 'not_discussed' }
+    if ($script:WorkloadStatuses -notcontains $v) {
+        throw "row ${RowNum}: invalid workload answer (must be one of $($script:WorkloadStatuses -join ', '))"
+    }
+    return $v
+}
+
+# ---------------------------------------------------------------------------------------------------------------
 # Preflight and main
 # ---------------------------------------------------------------------------------------------------------------
 
 function Get-Failures($Node, [string]$Path = '') {
+    if ($Node -is [Array]) {
+        for ($i = 0; $i -lt $Node.Length; $i++) { Get-Failures ($Node[$i]) "${Path}[$i]" }
+        return
+    }
     if (-not (Test-IsMap $Node)) { return }
     if (Test-Prop $Node 'error') {
         [pscustomobject]@{ Path = $(if ($Path) { $Path } else { '(root)' }); Message = [string](Get-Prop $Node 'error') }
         return
     }
     foreach ($n in (Get-PropNames $Node)) {
-        Get-Failures (Get-Prop $Node $n) $(if ($Path) { "$Path.$n" } else { $n })
+        $v = Get-Prop $Node $n
+        # Some collectors (licensing) keep an "errors" list beside partial data. Mirrors preflight.py failures().
+        if ($n -eq 'errors' -and $v -is [System.Collections.IEnumerable] -and $v -isnot [string] -and -not (Test-IsMap $v)) {
+            foreach ($m in $v) {
+                [pscustomobject]@{ Path = $(if ($Path) { "$Path.errors" } else { 'errors' }); Message = [string]$m }
+            }
+            continue
+        }
+        Get-Failures $v $(if ($Path) { "$Path.$n" } else { $n })
+    }
+}
+
+# Permissions whose absence is silent: an empty answer, not a denial. Mirrors preflight.py SILENT_PERMS.
+$script:SilentPerms = [ordered]@{
+    VIEW_TPR_POLICY        = 'quorum policies read as none'
+    VIEW_TPR_CONFIGURATION = 'quorum settings read as none'
+    VIEW_ORGANIZATION      = 'quorum organisations read as none'
+    VIEW_CLUSTER_LICENSES  = 'cluster licence products read as unknown'
+}
+$script:QOwnRoles = 'query { currentUser { roles { id name } } }'
+$script:QRolePerms = 'query R($ids: [String!]!) { getRolesByIds(roleIds: $ids) { name effectivePermissions { operation } } }'
+
+# Returns @{ Missing = ordered map or $null; Reason = string or $null }. Mirrors preflight.py silent_gaps().
+function Get-SilentGaps($Client) {
+    try {
+        $roles = @((Invoke-RscQuery $Client $script:QOwnRoles @{} -Strict).currentUser.roles | Where-Object { $_ })
+        if (-not $roles.Count) { return @{ Missing = $null; Reason = 'the account reports no roles' } }
+        $got = @((Invoke-RscQuery $Client $script:QRolePerms @{ ids = @($roles | ForEach-Object { $_.id }) } -Strict).getRolesByIds)
+    }
+    catch { return @{ Missing = $null; Reason = (Get-Str $_.Exception.Message) } }
+    $ops = @{}
+    foreach ($r in $got) { foreach ($p in @($r.effectivePermissions)) { if ($p) { $ops[$p.operation] = $true } } }
+    $missing = [ordered]@{}
+    foreach ($k in $script:SilentPerms.Keys) { if (-not $ops.ContainsKey($k)) { $missing[$k] = $script:SilentPerms[$k] } }
+    return @{ Missing = $missing; Reason = $null }
+}
+
+# Probes each restart query on its own, strictly. Several restart collectors fall back quietly when a query is denied
+# (m365Mvc, devOpsProtectedObjectCountSummary, the licence queries), and a denied nested field comes back null with
+# partial data, so the collector pass alone can print ok. Same query strings as the collectors. Mirrors preflight.py.
+function Get-RestartProbes($Client) {
+    $since = Get-IsoUtc ([datetime]::UtcNow.AddDays(-365))
+    $probes = @(
+        @('snappableConnection (protected filter)', $script:QProtected, @{ after = $null }),
+        @('activeDirectoryDomains', $script:QAdDomains, @{ after = $null }),
+        @('activeDirectoryDomainControllers', $script:QAdDomainControllers, @{ after = $null }),
+        @('azureAdDirectories', $script:QEntraDirectories, @{ after = $null }),
+        @('o365Orgs', $script:QM365Orgs, @{ after = $null }),
+        @('m365Mvc', $script:QM365Mvc, 'mvc'),
+        @('devOpsProtectedObjectCountSummary', $script:QDevOpsSummary, @{ t = 'GITHUB_REPOSITORY' }),
+        @('m365LicenseEntitlement', $script:QM365License, @{}),
+        @('allRcvAccountEntitlements', $script:QRcvEntitlements, @{}),
+        @('activitySeriesConnection', $script:QRestoreSeries, @{ after = $null; first = 1; types = $script:RecoveryEventTypes; since = $since }),
+        @('recoveryPlansBasicInfo.latestRecovery.recoveryType', $script:QRecoveryPlans, @{ after = $null })
+    )
+    foreach ($p in $probes) {
+        $err = $null
+        try {
+            $vars = $p[2]
+            if ($vars -is [string]) {
+                # m365Mvc needs a real orgId; with no M365 org there is nothing to probe.
+                $orgs = @((Invoke-RscQuery $Client $script:QM365Orgs @{ after = $null } -Strict).o365Orgs.nodes)
+                if (-not $orgs.Count -or $null -eq $orgs[0]) {
+                    [pscustomobject]@{ Name = $p[0]; Error = 'skip: nothing to test against (no M365 org on this tenant)' }
+                    continue
+                }
+                $vars = @{ orgId = $orgs[0].id }
+            }
+            $null = Invoke-RscQuery $Client $p[1] $vars -Strict
+        }
+        catch {
+            $err = Get-Str $_.Exception.Message
+            # RSC's answer when a tenant feature is off. No permission fixes it, so it is not a role problem.
+            if ($err.Contains('appropriate features enabled')) {
+                $err = 'n/a: feature not enabled on this tenant (not a permission; reported as unknown)'
+            }
+        }
+        [pscustomobject]@{ Name = $p[0]; Error = $err }
     }
 }
 
@@ -1556,11 +2720,49 @@ function Invoke-Preflight($Client) {
         }
         else { Write-Host "ok    $name" }
     }
+    Write-Host 'restart query probes:'
+    foreach ($p in (Get-RestartProbes $Client)) {
+        if ($null -eq $p.Error) { Write-Host "ok    $($p.Name)" }
+        elseif ($p.Error.StartsWith('skip:')) { Write-Host "skip  $($p.Name): $($p.Error.Substring(6))" }
+        elseif ($p.Error.StartsWith('n/a:')) { Write-Host "n/a   $($p.Name): $($p.Error.Substring(5))" }
+        else {
+            $bad++
+            Write-Host ("FAIL  {0}: {1}" -f $p.Name, $p.Error.Substring(0, [Math]::Min(140, $p.Error.Length)))
+        }
+    }
+    Write-Host 'silent-gap permissions (an empty answer, not a denial, if missing):'
+    $gaps = Get-SilentGaps $Client
+    if ($null -eq $gaps.Missing) {
+        $bad++
+        Write-Host ("FAIL  could not read this account's role permissions, so these are unverified: {0}" -f $gaps.Reason.Substring(0, [Math]::Min(120, $gaps.Reason.Length)))
+        Write-Host ("      check the role holds {0}" -f ($script:SilentPerms.Keys -join ', '))
+    }
+    elseif ($gaps.Missing.Count) {
+        foreach ($k in $gaps.Missing.Keys) { $bad++; Write-Host "FAIL  $k not granted: $($gaps.Missing[$k])" }
+    }
+    else { Write-Host 'ok    all granted' }
     if ($bad) {
         Write-Host "$bad problem(s): grant the missing view permissions or expect those areas to be reported as not assessed"
     }
     else { Write-Host 'all collectors can read' }
     return $(if ($bad) { 1 } else { 0 })
+}
+
+function Get-CollectorVersion {
+    $self = $PSCommandPath
+    try {
+        $v = & git -C (Split-Path -Parent $self) describe --tags --always --dirty 2>$null
+        if ($LASTEXITCODE -eq 0 -and $v) { return ([string]$v).Trim() }
+    } catch { }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $hex = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($self))) -replace '-', ''
+    return $hex.ToLower().Substring(0, 12)
+}
+
+function Set-BundleProvenance($Bundle) {
+    $bad = @($Bundle.status.Keys | Where-Object { $Bundle.status[$_] -ne 'ok' })
+    $Bundle['complete'] = ($bad.Count -eq 0)
+    $Bundle['incomplete_sections'] = $bad
 }
 
 function Invoke-Collect($Client, [string]$Customer, [string]$OutDir, [bool]$DoRedact) {
@@ -1569,15 +2771,24 @@ function Invoke-Collect($Client, [string]$Customer, [string]$OutDir, [bool]$DoRe
         collected_at = (Get-Date).ToUniversalTime().ToString('o')
         status       = [ordered]@{}
         data         = [ordered]@{}
+        schema_version = '5.0'
+        collector    = [ordered]@{ name = 'rubrik-cyber-readiness'; version = (Get-CollectorVersion); runtime = 'powershell' }
+        run_id       = [guid]::NewGuid().ToString()
+        section_times = [ordered]@{}
     }
     foreach ($name in $script:Collectors.Keys) {
         try {
             $bundle.data[$name] = & $script:Collectors[$name] $Client
-            $bundle.status[$name] = 'ok'
+            $section = $bundle.data[$name]
+            if ((Test-IsMap $section) -and (Test-Prop $section 'error')) { $bundle.status[$name] = 'error' }
+            elseif (Get-Failures $section | Select-Object -First 1) { $bundle.status[$name] = 'partial' }
+            else { $bundle.status[$name] = 'ok' }
         }
         catch { $bundle.status[$name] = 'error: ' + (Get-Short (Get-Str $_.Exception.Message)) }  # record and continue
+        $bundle.section_times[$name] = (Get-Date).ToUniversalTime().ToString('o')
         Write-Host "${name}: $($bundle.status[$name])"
     }
+    Set-BundleProvenance $bundle
     $dir = Join-Path (Resolve-UserPath $OutDir) $Customer
     [void](New-Item -ItemType Directory -Force -Path $dir)
     $path = Join-Path $dir 'bundle.json'
@@ -1596,6 +2807,15 @@ function Invoke-Collect($Client, [string]$Customer, [string]$OutDir, [bool]$DoRe
 
 # Dot-sourcing (the tests do this) loads the functions without running anything.
 if ($MyInvocation.InvocationName -ne '.') {
+    if ($ScopingTemplate) {
+        $fromPath = ''
+        if ($From) { $fromPath = Resolve-UserPath $From }
+        try { Write-ScopingTemplate (Resolve-UserPath $ScopingTemplate) $fromPath }
+        catch { Write-Host ('-From: ' + (Get-Short (Get-Str $_.Exception.Message))); exit 2 }
+        Write-Host "wrote $ScopingTemplate"
+        exit 0
+    }
+    if (-not $ServiceAccount) { throw 'ServiceAccount is required (-ServiceAccount <path to service account JSON>)' }
     $client = Connect-Rsc $ServiceAccount
     if ($Preflight) { exit (Invoke-Preflight $client) }
     Invoke-Collect $client $Customer $Out $Redact.IsPresent

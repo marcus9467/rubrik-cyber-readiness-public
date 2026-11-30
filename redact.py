@@ -131,8 +131,11 @@ def redact_bundle(bundle):
             t["name"] = ps("archive", t.get("name"))
 
     # Recovery plans: names identify applications and business units.
+    # Plan ids are RSC object ids; nothing joins on them outside this section, so they take the plan kind too.
     for p in d.get("recovery", {}).get("plans", []) or []:
         p["name"] = ps("plan", p.get("name"))
+        if "id" in p:
+            p["id"] = ps("plan", p.get("id"))
 
     # Clusters
     for c in d.get("clusters", {}).get("clusters", []) or []:
@@ -151,6 +154,10 @@ def redact_bundle(bundle):
         for t in un.get(tally, []) or []:
             t["key"] = ps(kind, t["key"])
     env = inv.get("vmEnvironment", {})
+    # SLA ids: same kind as sla.slas[].id so one SLA keeps one pseudonym.
+    for t in env.get("slaIdCounts", []) or []:
+        if isinstance(t, dict):
+            t["key"] = ps("sla", t.get("key"))
     for t in env.get("matchedText", []) or []:
         t["key"] = ps("obj", t["key"])
     for v in env.get("unprotectedNonProd", []) or []:
@@ -174,9 +181,11 @@ def redact_bundle(bundle):
     if isinstance(wh, dict):
         wh.pop("items", None)
 
+    _redact_estate(d, ps)
+
     # Error stubs can echo ids or hostnames from the API; keep the shape, drop the text.
     for name, status in list(b.get("status", {}).items()):
-        if status != "ok":
+        if status not in ("ok", "partial"):
             b["status"][name] = "error (detail withheld by redaction)"
     _strip_error_text(d)
 
@@ -186,10 +195,75 @@ def redact_bundle(bundle):
     return b, {"salt_note": "keep this file; it reverses the pseudonyms", "map": ps.map}
 
 
+def _redact_estate(d, ps):
+    """Restart estate sections (protected, directory, saas). Names, ids, SLA and cluster names are customer data.
+
+    Same kinds as the existing sections (obj, cluster, sla) so one real name keeps one pseudonym everywhere."""
+    for r in (d.get("protected") or {}).get("rows", []) or []:
+        r["fid"] = ps("obj", r.get("fid"))
+        r["name"] = ps("obj", r.get("name"))
+        r["clusterName"] = ps("cluster", r.get("clusterName"))
+        r["slaName"] = ps("sla", r.get("slaName"))
+    # Per-object placement: same kinds as protected.rows, so a row still joins to its protected row once redacted.
+    # Locations are inventory paths (vCenter, host, folder) and identify the customer's environment.
+    for r in (d.get("placement") or {}).get("rows", []) or []:
+        r["fid"] = ps("obj", r.get("fid"))
+        r["name"] = ps("obj", r.get("name"))
+        r["location"] = ps("loc", r.get("location"))
+        r["clusterName"] = ps("cluster", r.get("clusterName"))
+        r["slaName"] = ps("sla", r.get("slaName"))
+        for t in (r.get("archiveTargets") or []) + (r.get("actual") or []):
+            t["name"] = ps("archive", t.get("name"))
+            if t.get("region"):
+                t["region"] = ps("region", t["region"])
+    for g in (d.get("placement") or {}).get("byBrik", []) or []:
+        g["key"] = ps("cluster", g.get("key"))
+    # Cloud Direct shares: names, export paths and the NAS system are customer data. Share ids take the obj kind.
+    for r in (d.get("placement") or {}).get("ncdShares", []) or []:
+        r["fid"] = ps("obj", r.get("fid"))
+        r["name"] = ps("obj", r.get("name"))
+        r["location"] = ps("loc", r.get("location"))
+        r["clusterName"] = ps("cluster", r.get("clusterName"))
+        r["slaName"] = ps("sla", r.get("slaName"))
+        for t in r.get("actual") or []:
+            t["name"] = ps("archive", t.get("name"))
+            if t.get("region"):
+                t["region"] = ps("region", t["region"])
+    # A target RSC could not read is named in actualErrors. Those names identify locations.
+    for e in ((d.get("placement") or {}).get("actualErrors") or {}).values():
+        for u in (e.get("unread") or []) if isinstance(e, dict) else []:
+            u["name"] = ps("archive", u.get("name"))
+            u["error"] = "withheld by redaction"
+    # Per-object restores: the fid is the same object id as protected.rows[].fid, so it takes the same kind. That keeps
+    # the restore joinable to its protected row in a redacted bundle and keeps the raw fid out of the shared file.
+    for r in (d.get("restores") or {}).get("byObject", []) or []:
+        if isinstance(r, dict):
+            r["fid"] = ps("obj", r.get("fid"))
+
+    def items(lst, kind):
+        for i in lst if isinstance(lst, list) else []:
+            i["id"] = ps(kind, i.get("id"))
+            i["name"] = ps(kind, i.get("name"))
+            if i.get("slaName"):
+                i["slaName"] = ps("sla", i["slaName"])
+
+    directory = d.get("directory") or {}
+    ad = directory.get("ad") or {}
+    items(ad.get("domains"), "dir")
+    items(ad.get("domainControllers"), "obj")
+    items((directory.get("entra") or {}).get("directories"), "dir")
+    items((directory.get("okta") or {}).get("tenants"), "dir")
+
+    saas = d.get("saas") or {}
+    items((saas.get("m365") or {}).get("orgs"), "org")
+
+
 def _strip_error_text(node):
     if isinstance(node, dict):
         if "error" in node:
             node["error"] = "withheld by redaction"
+        if isinstance(node.get("errors"), list):
+            node["errors"] = ["withheld by redaction"] * len(node["errors"])
         for v in node.values():
             _strip_error_text(v)
     elif isinstance(node, list):

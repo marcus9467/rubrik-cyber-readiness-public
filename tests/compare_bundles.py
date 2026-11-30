@@ -3,14 +3,14 @@
 Usage: python3 tests/compare_bundles.py A.json B.json [--mask] [--unordered]
 --mask replaces `<kind>-<8 hex>` pseudonyms with `<kind>-*` first, because each run uses a random salt.
 --unordered sorts lists and ignores lastLogin / lastConnectionTime, for comparing two live-tenant runs.
-Ignores `customer` and `collected_at`. Prints each difference as a path, exits 1 if any.
+Ignores customer, collected_at and data.interview.answered_at (the interview section is diffed like the rest). Prints each difference as a path, exits 1 if any.
 """
 import json
 import re
 import sys
 
 PSEUDO = re.compile(
-    r"\b(user|email|svc|client|role|group|idp|ip|org|policy|sla|cluster|obj|loc|acct|archive|plan)-[0-9a-f]{8}\b")
+    r"\b(user|email|svc|client|role|group|idp|ip|org|policy|sla|cluster|obj|loc|acct|archive|plan|dir)-[0-9a-f]{8}\b")
 
 
 def mask(node):
@@ -67,6 +67,7 @@ def main():
     for x in (a, b):
         x.pop("customer", None)
         x.pop("collected_at", None)
+        (x.get("data") or {}).get("interview", {}).pop("answered_at", None)  # wall clock, differs per run
     if "--mask" in sys.argv:
         a, b = mask(a), mask(b)
     if "--unordered" in sys.argv:

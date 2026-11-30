@@ -111,7 +111,142 @@ HOOKS = [
 ]
 
 
+ESTATE_PROT = [
+    {"id": "p-1", "fid": "f-1", "name": "acme-dc01", "objectType": "VmwareVirtualMachine", "complianceStatus": "IN_COMPLIANCE",
+     "lastSnapshot": "2026-11-10T01:00:00.000Z", "protectedOn": "2026-01-01T00:00:00.000Z",
+     "slaDomain": {"name": "Gold"}, "cluster": {"name": "philly-01"}},
+    {"id": "p-2", "fid": "f-2", "name": "acme-vcenter", "objectType": "VmwareVirtualMachine", "complianceStatus": "OUT_OF_COMPLIANCE",
+     "lastSnapshot": "2026-11-01T01:00:00.000Z", "protectedOn": None,
+     "slaDomain": {"name": "Bronze"}, "cluster": {"name": "philly-01"}},
+    {"id": "p-3", "fid": "f-3", "name": "acme-fs01", "objectType": "WindowsFileset", "complianceStatus": "IN_COMPLIANCE",
+     "lastSnapshot": None, "protectedOn": None, "slaDomain": None, "cluster": None},
+]
+ESTATE_TYPE_COUNTS = {"VmwareVirtualMachine": 40, "WindowsFileset": 7}
+GOLD = {"id": "s-1", "name": "Gold"}
+NOSLA = {"id": "UNPROTECTED", "name": "Unprotected"}
+
+
+# Per-object placement. Gold archives to AWS plus RCV on c-a. acme-orphan sits on c-b, which no target maps to.
+PLACEMENT = [
+    {"id": "pl-1", "fid": "plf-1", "name": "acme-dc01", "objectType": "VmwareVirtualMachine", "location": "vc01/dc/prod",
+     "lastSnapshot": "2026-11-10T01:00:00.000Z", "logicalBytes": 5000, "localSnapshots": 6, "localStorage": 4000,
+     "replicaSnapshots": 0, "replicaStorage": 0, "archiveSnapshots": 3, "archiveStorage": 900,
+     "latestArchivalSnapshot": "2026-11-09T01:00:00.000Z", "archivalComplianceStatus": "IN_COMPLIANCE",
+     "slaDomain": {"id": "s-1", "name": "Gold"}, "cluster": {"id": "c-a", "name": "philly-01"}},
+    {"id": "pl-2", "fid": "plf-2", "name": "acme-vcenter", "objectType": "VmwareVirtualMachine", "location": "vc01/dc/mgmt",
+     "lastSnapshot": "2026-11-10T01:00:00.000Z", "logicalBytes": 2000, "localSnapshots": 4, "localStorage": 1500,
+     "replicaSnapshots": 0, "replicaStorage": 0, "archiveSnapshots": 0, "archiveStorage": 0,
+     "latestArchivalSnapshot": None, "archivalComplianceStatus": None,
+     "slaDomain": {"id": "s-1", "name": "Gold"}, "cluster": {"id": "c-a", "name": "philly-01"}},
+    {"id": "pl-3", "fid": "plf-3", "name": "acme-orphan", "objectType": "WindowsFileset", "location": "fs01",
+     "lastSnapshot": None, "logicalBytes": 300, "localSnapshots": 2, "localStorage": 200,
+     "replicaSnapshots": 2, "replicaStorage": 200, "archiveSnapshots": 0, "archiveStorage": None,
+     "latestArchivalSnapshot": None, "archivalComplianceStatus": None,
+     "slaDomain": {"id": "s-1", "name": "Gold"}, "cluster": {"id": "c-b", "name": "nyc-01"}},
+    # One SLA target, nothing archived: archiveTargets has 1 entry, actual has 0.
+    {"id": "pl-4", "fid": "plf-4", "name": "acme-one-target", "objectType": "VmwareVirtualMachine", "location": "vc01/dc/one",
+     "lastSnapshot": None, "logicalBytes": 100, "localSnapshots": 1, "localStorage": 100,
+     "replicaSnapshots": 0, "replicaStorage": 0, "archiveSnapshots": 0, "archiveStorage": 0,
+     "latestArchivalSnapshot": None, "archivalComplianceStatus": None,
+     "slaDomain": {"id": "s-rcv-only", "name": "RCV-only"}, "cluster": {"id": "c-a", "name": "philly-01"}},
+    # No SLA target, one actual entry (cloud native): archiveTargets has 0 entries, actual has 1.
+    {"id": "pl-5", "fid": "plf-5", "name": "acme-one-actual", "objectType": "AzureNativeVm", "location": "sub/rg/one",
+     "lastSnapshot": None, "logicalBytes": 100, "localSnapshots": 1, "localStorage": 100,
+     "replicaSnapshots": 0, "replicaStorage": 0, "archiveSnapshots": 2, "archiveStorage": 50,
+     "latestArchivalSnapshot": None, "archivalComplianceStatus": None,
+     "slaDomain": {"id": "s-none", "name": "NoArchive"}, "cluster": {"id": "c-a", "name": "philly-01"}},
+]
+
+# Where the data really landed. The per-target report leaves the location fields empty, as RSC does.
+def _info(fid, **kw):
+    return {"workloadFid": fid, "archivalLocationName": "", "locationType": "", "isRcv": False, "storageTier": "STANDARD",
+            "storageUsage": 100, "numActiveSnapshots": 3, "latestArchivedSnapshotDate": "2026-11-09T00:00:00Z", **kw}
+
+
+PLACEMENT_PER_TARGET = {"t-1": [_info("plf-1")], "t-3": [_info("plf-1")], "t-bad": "boom"}
+PLACEMENT_CLOUD_NATIVE = [_info("plf-3", archivalLocationName="cnp-eastus", locationType="AZURE", storageTier="COOL"),
+                          _info("plf-5", archivalLocationName="cnp-westus", locationType="AZURE", storageTier="HOT")]
+PLACEMENT_NCD = [
+    {"id": "ncd-1", "name": "acme-share-1", "exportPath": "/vol/acme1", "isRelic": False, "isArchived": False,
+     "effectiveSlaDomain": {"id": "n-1", "name": "NCD-Gold"}, "cloudDirectNasSystem": {"name": "acme-ontap-1"},
+     "targets": {"targets": [{"name": "acme-ncd-rcv", "provider": "rcvazs", "region": "eastus", "tier": "Cool",
+                              "archivalLocationId": "x"}]}},
+    {"id": "ncd-2", "name": "acme-share-2", "exportPath": "/vol/acme2", "isRelic": False, "isArchived": False,
+     "effectiveSlaDomain": {"id": "n-1", "name": "NCD-Gold"}, "cloudDirectNasSystem": {"name": "acme-ontap-1"},
+     "targets": {"targets": []}},
+]
+
+M365_COUNTS = {"O365Mailbox": (100, 90), "O365Site": (5, 5)}
+
+
+def estate_answer(q, v):
+    """Restart estate collectors (protected, directory, saas). Returns None when q is not one of theirs."""
+    if "query PlacementSlas(" in q:
+        extra = [{"id": "s-rcv-only", "archivalSpecs": [{"archivalLocationToClusterMapping": [
+                      {"cluster": {"id": "c-a"}, "location": {"name": "rcv-az", "targetType": "RCS_AZURE"}}]}]},
+                 {"id": "s-none", "archivalSpecs": []}]
+        return {"slaDomains": PAGE([s for s in SLAS if s["id"] != "UNPROTECTED"] + extra)}
+    if "query PlacementCloudNative(" in q:
+        return {"allArchivalPerObjectInfo": PAGE(PLACEMENT_CLOUD_NATIVE)}
+    if "query PlacementTargets(" in q:
+        return {"targets": PAGE([{"id": "t-1", "name": "RCV-Backup-acme-philly", "targetType": "RCS_AZURE"},
+                                 {"id": "t-3", "name": "AWS:acme-s3-archive", "targetType": "AWS"},
+                                 {"id": "t-bad", "name": "acme-unreadable", "targetType": "RCS_AZURE"}])}
+    if "query PlacementPerTarget(" in q:
+        rows = PLACEMENT_PER_TARGET[v["input"]]
+        if rows == "boom":
+            raise PermissionError("An unexpected internal error occurred.")
+        return {"archivalPerObjectInfo": PAGE(rows)}
+    if "query PlacementNcd(" in q:
+        return {"cloudDirectNasShares": PAGE(PLACEMENT_NCD)}
+    if "query Placement(" in q:
+        return {"snappableConnection": PAGE(PLACEMENT)}
+    if "query Protected(" in q:
+        if v.get("after") is None:
+            return {"snappableConnection": {"count": 3, "nodes": ESTATE_PROT[:2],
+                                            "pageInfo": {"hasNextPage": True, "endCursor": "p2"}}}
+        return {"snappableConnection": PAGE(ESTATE_PROT[2:])}
+    if "query OktaTenants(" in q:
+        return {"snappableConnection": PAGE([{"id": "ok-1", "fid": "okf-1", "name": "acme.okta.example",
+                                              "protectionStatus": "Protected", "lastSnapshot": "2026-11-09T00:00:00.000Z",
+                                              "slaDomain": {"name": "Gold"}}])}
+    if "activeDirectoryDomainControllers(" in q:
+        return {"activeDirectoryDomainControllers": PAGE([
+            {"id": "dc-1", "hostname": "dc01.acme.example", "isRelic": False, "effectiveSlaDomain": GOLD,
+             "newestSnapshot": {"date": "2026-11-10T00:00:00.000Z"}},
+            {"id": "dc-2", "hostname": "dc02.acme.example", "isRelic": False, "effectiveSlaDomain": NOSLA,
+             "newestSnapshot": None},
+            {"id": "dc-3", "hostname": "old.acme.example", "isRelic": True, "effectiveSlaDomain": NOSLA,
+             "newestSnapshot": None}])}
+    if "activeDirectoryDomains(" in q:
+        return {"activeDirectoryDomains": PAGE([
+            {"id": "d-1", "domainName": "corp.acme.example", "isArchived": False, "effectiveSlaDomain": GOLD}])}
+    if "azureAdDirectories(" in q:
+        return {"azureAdDirectories": PAGE([
+            {"id": "e-1", "domainName": "acme.onmicrosoft.example", "isRelic": False, "isIntuneEnabled": True,
+             "effectiveSlaDomain": NOSLA, "latestSnapshotTime": None}])}
+    if "o365Orgs(" in q:
+        if "workloadSummary" in q and "workloadTypes" not in q:
+            raise RuntimeError("HTTP 400: [QueryAnalysisError] workloadSummary argument workloadTypes is required")
+        return {"o365Orgs": PAGE([
+            {"id": "org-1", "name": "Acme M365", "unprotectedUsersCount": 12, "effectiveSlaDomain": GOLD}])}
+    if "m365Mvc(" in q:
+        return {"m365Mvc": {"count": 2}}
+    if "devOpsProtectedObjectCountSummary(" in q:
+        if v["t"] == "AZURE_DEVOPS_REPOSITORY":
+            raise PermissionError("Not entitled to access this resource")
+        return {"devOpsProtectedObjectCountSummary": {"protectedCount": 8, "totalCount": 10}}
+    return None
+
+
 def answer(q, v):
+    est = estate_answer(q, v)
+    if est is not None:
+        return est
+    return _answer(q, v)
+
+
+def _answer(q, v):
     if "mfaSetting" in q:
         return {"mfaSetting": {"isTotpEnforcedGlobal": False, "isTotpGlobalEnforceLocked": False,
                                "isTotpMandatory": False, "mandatoryTotpEnforcementDate": "2026-12-01T00:00:00.000Z",
@@ -139,6 +274,14 @@ def answer(q, v):
                                                   "platformCoverage": [cov("VMWARE", 6, 9), cov("CLOUD", 4, 11)]}}
     if "snappableConnection(first:1" in q:
         f = v["f"]
+        if "objectType" in f:  # estate collectors: per-type counts (protected byType, Okta/GWS/ADO fallback)
+            t = f["objectType"][0]
+            n = ESTATE_TYPE_COUNTS.get(t, 4 if t.startswith("GOOGLE_WORKSPACE") else 0)
+            if "protectionStatus" in f and t.startswith("GOOGLE_WORKSPACE"):
+                n = n // 2
+            if t in M365_COUNTS:  # (total, protected) for the M365 split
+                n = M365_COUNTS[t][1 if "protectionStatus" in f else 0]
+            return {"snappableConnection": {"count": n}}
         if "slaDomain" in f:  # per-SLA active, protected count (offsite collector)
             sid = f["slaDomain"]["id"][0]
             if sid == "s-bad":
@@ -152,13 +295,13 @@ def answer(q, v):
             n = {"Protected": 80, "NoSla": 15, "DoNotProtect": 5}[f["protectionStatus"][0]]
         return {"snappableConnection": {"count": n}}
     if "snappableConnection" in q:
-        rows = [{"id": "o-1", "name": "acme-epic-db01", "objectType": "VmwareVm", "location": "vc01/dc/folder",
+        rows = [{"id": "o-1", "name": "acme-epic-db01", "objectType": "VmwareVirtualMachine", "location": "vc01/dc/folder",
                  "protectionStatus": "NoSla", "complianceStatus": "NOT_APPLICABLE", "logicalBytes": 1000,
                  "cluster": {"id": "c-a", "name": "philly-01"}},
-                {"id": "o-1", "name": "acme-epic-db01", "objectType": "VmwareVm", "location": "vc01/dc/folder",
+                {"id": "o-1", "name": "acme-epic-db01", "objectType": "VmwareVirtualMachine", "location": "vc01/dc/folder",
                  "protectionStatus": "NoSla", "complianceStatus": "NOT_APPLICABLE", "logicalBytes": 1000,
                  "cluster": {"id": "c-b", "name": "nyc-01"}},
-                {"id": "o-2", "name": "qa-share", "objectType": "NasShare", "location": "/",
+                {"id": "o-2", "name": "qa-share", "objectType": "NAS_FILESET", "location": "/",
                  "protectionStatus": "DoNotProtect", "complianceStatus": "NOT_APPLICABLE", "logicalBytes": None,
                  "cluster": None}]
         return {"snappableConnection": PAGE(rows)}
@@ -175,6 +318,27 @@ def answer(q, v):
              "earliestMetric": None, "context": {"metrics": [m("b"), m("c")]}},
             {"category": "SECURITY", "value": 55.0, "calculatedAt": "x", "date": "2026-10-17T00:00:00.000Z",
              "earliestMetric": None, "context": None}]}
+    # --- R4b proof collectors: restores, licensing ---
+    if "activitySeriesConnection" in q:
+        return {"activitySeriesConnection": PAGE([
+            {"fid": "fid-vm-1", "objectType": "VmwareVirtualMachine", "lastActivityType": "Recovery",
+             "lastActivityStatus": "Success", "startTime": "2026-10-20T10:00:00.000Z",
+             "lastUpdated": "2026-10-20T10:30:00.000Z"},
+            {"fid": "fid-vm-1", "objectType": "VmwareVirtualMachine", "lastActivityType": "Recovery",
+             "lastActivityStatus": "Failure", "startTime": "2026-10-25T10:00:00.000Z",
+             "lastUpdated": "2026-10-25T10:30:00.000Z"}])}
+    if "allRcvAccountEntitlements" in q:
+        return {"allRcvAccountEntitlements": {"entitlements": [
+            {"orderNumber": "o-1", "entitlement": {"tier": "BACKUP", "capacity": 10, "isReplaced": False,
+                                                   "expirationDate": "2030-01-12T00:00:00.000Z"}},
+            {"orderNumber": "o-2", "entitlement": {"tier": "RECOVERY", "capacity": 5, "isReplaced": False,
+                                                   "expirationDate": "2030-01-01T00:00:00.000Z"}}]}}
+    if "m365LicenseEntitlement" in q:
+        return {"m365LicenseEntitlement": {"usersEntitled": 500, "capacityEntitledInBytes": 1000000000000}}
+    if "allLicensedProducts" in q:
+        return {"allLicensedProducts": {"clusterProducts": [
+            {"product": "SCALE", "numClusters": 2, "purchasedCapacityBytes": 5e13, "registeredCapacityBytes": 4e13,
+             "nextExpiringTime": "2030-01-01T00:00:00.000Z"}]}}
     if "rcvAccountEntitlement" in q:
         return {"rcvAccountEntitlement": {"entitlements": ENTITLEMENTS}}
     if "targets(" in q and "consumedBytes" in q:
@@ -292,7 +456,7 @@ def answer(q, v):
             {"id": "rp1", "name": "AD", "isArchived": False, "recoveryPlanStatus": "CONFIGURED",
              "recoveryPlanType": "CYBER_RECOVERY", "workloadType": "VM", "numChildren": 3,
              "latestRecovery": {"endTime": "2026-09-01T00:00:00.000Z", "recoveryOutcome": "FAILED",
-                                "isAdhocRecovery": False},
+                                "isAdhocRecovery": False, "recoveryType": "CYBER"},
              "recoverySchedule": {"nextRunTime": "2026-11-01T00:00:00.000Z"}},
             {"id": "rp2", "name": "web", "isArchived": False, "recoveryPlanStatus": "DRAFT",
              "recoveryPlanType": "TEST", "workloadType": "VM", "numChildren": 1, "latestRecovery": None,

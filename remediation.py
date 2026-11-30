@@ -154,6 +154,24 @@ REMEDIATION = {
         "steps": ["Where retention-locked SLAs archive data, enable compliance immutability on the archival location."],
         "docs": [("Archival policy", f"{D}/saas/archival_policy.html")],
     },
+    "S-3": {
+        "steps": [
+            "List the archive targets in the customer's own storage and the SLA Domains that send to each.",
+            "For critical workloads, add Rubrik Cloud Vault as the archive target, or move the target to a tenant "
+            "with its own identity that production administrators cannot reach.",
+            "Where an existing target is already isolated, record the evidence so the assessment counts it.",
+        ],
+        "docs": [],
+    },
+    "S-4": {
+        "steps": [
+            "List the archiving SLA Domains with short local retention and the workloads they protect.",
+            "Check free capacity on the clusters behind them.",
+            "Extend local retention on the SLAs for critical workloads so recent recovery points stay on the cluster "
+            "for at least the expected dwell time.",
+        ],
+        "docs": [],
+    },
     "RP-1": {
         "steps": [
             "List the SLA Domains behind the affected objects and rank them by criticality.",
@@ -198,13 +216,6 @@ REMEDIATION = {
             "Assign the SLA consistently, ideally at folder or vCenter level.",
         ],
         "docs": [VM_PROTECT],
-    },
-    "C-4": {
-        "steps": [
-            "Confirm the list with the customer: which systems must be up before anything else can be restored.",
-            "Assign an SLA Domain to each, with retention lock, and add them to a recovery plan.",
-        ],
-        "docs": [],
     },
     "C-5": {
         "steps": [
@@ -305,6 +316,83 @@ REMEDIATION = {
             "Add a syslog export rule on each affected cluster, pointing at the SIEM.",
             "Or add an SNMP trap receiver if the monitoring team works from traps.",
             "Send a test event and confirm it arrives.",
+        ],
+        "docs": [],
+    },
+    "I-1": {
+        "steps": [
+            "Open the named service and read which condition is not yet met.",
+            "Fix or evidence that condition with the owning team, then re-answer the interview.",
+            "Repeat for the next gate; later layers wait on earlier ones.",
+        ],
+        "docs": [],
+    },
+    "I-2": {
+        "steps": [
+            "Name who can approve moving from one recovery stage to the next.",
+            "Write down how rebuild versus repair is decided, the minimum business scope and the restart order.",
+            "Schedule a rehearsal of the sequence and record the date.",
+        ],
+        "docs": [],
+    },
+    "I-3": {
+        "steps": [
+            "Run a restart test for each listed service.",
+            "Record the measured recovery time in hours and the month of the test.",
+        ],
+        "docs": [],
+    },
+    "I-4": {
+        "steps": [
+            "Hand the unanswered services to their owners and collect answers.",
+            "Mark services that do not exist in this organization as not applicable.",
+        ],
+        "docs": [],
+    },
+    "I-5": {
+        "steps": [
+            "Compare the attested answer with the observed RSC configuration for the named service.",
+            "Correct the answer or fix the configuration, then collect again.",
+        ],
+        "docs": [],
+    },
+    "I-6": {
+        "steps": [
+            "Name the single most important service and agree in writing how long the business can be without it.",
+            "Run a restart test for the capabilities that service depends on and record the measured times.",
+            "If the tested times are longer than the tolerance, improve those recoveries or agree a longer tolerance.",
+        ],
+        "docs": [],
+    },
+    "I-7": {
+        "steps": [
+            "Put the seven categories in front of the recovery, security, application and business owners together.",
+            "For each category record in scope, or out of scope with the reason and the person who decided.",
+            "Revisit any category that was not discussed. Silence is not a decision to leave it out.",
+        ],
+        "docs": [],
+    },
+    "I-8": {
+        "steps": [
+            "For each listed workload, check whether it is onboarded in RSC and assigned an SLA Domain.",
+            "Onboard it and protect it, or record it as out of scope with the owner who decided.",
+            "Collect again and confirm the workload now reads as protected.",
+        ],
+        "docs": [],
+    },
+    "I-9": {
+        "steps": [
+            "Ask the workload owner whether the answer or the tenant is wrong.",
+            "If the workload is gone, remove it from RSC. If it is real, change the answer to in scope.",
+            "Collect again so the answer and the tenant agree.",
+        ],
+        "docs": [],
+    },
+    "I-10": {
+        "steps": [
+            "Where a group is out of scope but a workload in it is in scope, decide which answer stands.",
+            "Where a group is in scope but every workload in it is not applicable, confirm the group applies.",
+            "Name the person who decided each exclusion.",
         ],
         "docs": [],
     },
