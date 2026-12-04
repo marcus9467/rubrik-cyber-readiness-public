@@ -150,6 +150,15 @@ REMEDIATION = {
         ],
         "docs": [RL_OVERVIEW, RL_MODES],
     },
+    "S-5": {
+        "steps": [
+            "List the NAS Cloud Direct SLA Domains the readout names and the shares each protects.",
+            "On the NAS Cloud Direct cluster, confirm whether each locks retention and archives to an immutable target.",
+            "Ask Rubrik Support why RSC refuses to show these SLA Domains to the assessment role, so the settings are "
+            "auditable in RSC like every other SLA.",
+        ],
+        "docs": [RL_OVERVIEW],
+    },
     "S-2": {
         "steps": ["Where retention-locked SLAs archive data, enable compliance immutability on the archival location."],
         "docs": [("Archival policy", f"{D}/saas/archival_policy.html")],

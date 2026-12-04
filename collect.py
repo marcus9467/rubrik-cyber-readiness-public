@@ -1,4 +1,7 @@
-"""Run all collectors and write bundle.json. One collector failing never stops the run.
+"""DEPRECATED (2026-12-04): use Invoke-CyberReadiness.ps1. Customers run the PowerShell collector; this one is kept
+only as the reference the PowerShell parity tests compare against, and will be removed.
+
+Run all collectors and write bundle.json. One collector failing never stops the run.
 
 Usage: python3 collect.py --sa ~/.rubrik/<instance>.json --customer LAB
 """
@@ -6,6 +9,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,7 +66,12 @@ def finalize_provenance(bundle):
     return bundle
 
 
+DEPRECATED = ("collect.py is deprecated and will be removed. Use Invoke-CyberReadiness.ps1 "
+              "(-ServiceAccount <sa.json> -Customer <NAME> -Redact).")
+
+
 def main():
+    print(DEPRECATED, file=sys.stderr)
     ap = argparse.ArgumentParser()
     ap.add_argument("--sa")
     ap.add_argument("--customer")

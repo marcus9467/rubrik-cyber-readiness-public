@@ -38,6 +38,18 @@ def _ok(section):
     return isinstance(section, (dict, list)) and not (isinstance(section, dict) and "error" in section)
 
 
+def _pct(n, d):
+    """Share of a count as display text. Never rounds a non-zero share to 0% or a partial one to 100%."""
+    if not d:
+        return "0%"
+    share = n / d
+    if 0 < share < 0.005:
+        return "<1%"
+    if 0.995 <= share < 1:
+        return ">99%"
+    return f"{share:.0%}"
+
+
 def _days_since(iso):
     if not iso:
         return None
@@ -230,7 +242,7 @@ def r_admin_share(d):
     sso = sum(u["domain"] != "LOCAL" for u in admins)
     return _f("R-1", "RBAC", "high" if share > ADMIN_SHARE_HIGH else "medium",
               "Most users hold a full-admin role",
-              f"{len(admins):,} of {len(users):,} users ({share:.0%}) hold an admin-equivalent role "
+              f"{len(admins):,} of {len(users):,} users ({_pct(len(admins), len(users))}) hold an admin-equivalent role "
               f"({len(admins) - sso:,} local, {sso:,} SSO). {rbac.describe_extra(admins, acc)} {_basis(acc)}".replace("  ", " "),
               "Create scoped roles (for example per workload type or per team) and move day-to-day users "
               "off Administrator. For SSO, map IdP groups to scoped roles.", "fix_now")
@@ -247,7 +259,7 @@ def r_admin_service_accounts(d):
     share = len(admins) / len(sa)
     return _f("R-2", "RBAC", "high" if share > ADMIN_SHARE_HIGH else "medium",
               "Service accounts with full-admin rights",
-              f"{len(admins):,} of {len(sa):,} service accounts ({share:.0%}) hold an admin-equivalent role. "
+              f"{len(admins):,} of {len(sa):,} service accounts ({_pct(len(admins), len(sa))}) hold an admin-equivalent role. "
               f"{rbac.describe_extra(admins, acc)} A leaked client secret for any of them would carry "
               f"administrator-level access.".replace("  ", " "),
               "Give each integration a role limited to what it calls, and rotate secrets on the rest.",
@@ -318,13 +330,46 @@ def s_retention_lock(d):
         return None
     if s["inUseLocked"] == s["inUse"]:
         return None
-    sev = "high" if s["inUseLocked"] == 0 else "medium"
+    locked, in_use = s["inUseLocked"], s["inUse"]
+    obj_locked, obj_any = s.get("objectsOnLockedSlas") or 0, s.get("objectsOnAnySla") or 0
+    # Severity and wording follow the locked share: the lower of the SLA and object shares, so a mostly-locked
+    # estate reads as such only when both counts agree.
+    share = min(locked / in_use, obj_locked / obj_any) if obj_any else locked / in_use
+    majority = share >= 0.5
+    sev = "high" if locked == 0 else "low" if majority else "medium"
+    fix = "Apply a retention-locked SLA to critical workloads so snapshots cannot be shortened or deleted early."
+    if majority:
+        return _f("S-1", "Immutability", sev, "Some SLAs are not retention locked",
+                  f"{in_use - locked:,} of {in_use:,} SLAs with protected objects are not retention locked "
+                  f"({s['total'] - s['retentionLocked']:,} of {s['total']:,} overall); "
+                  f"{obj_any - obj_locked:,} of {obj_any:,} objects on an SLA ({_pct(obj_any - obj_locked, obj_any)}) "
+                  f"sit on an unlocked SLA.", fix, "fix_now")
     return _f("S-1", "Immutability", sev, "Few SLAs use retention lock",
-              f"{s['inUseLocked']:,} of {s['inUse']:,} SLAs with protected objects are retention locked "
-              f"({s['retentionLocked']:,} of {s['total']:,} overall); only {s['objectsOnLockedSlas']:,} objects "
-              f"sit on a locked SLA out of {s['objectsOnAnySla']:,} on any SLA.",
-              "Apply a retention-locked SLA to critical workloads so snapshots cannot be shortened or deleted early.",
-              "fix_now")
+              f"{locked:,} of {in_use:,} SLAs with protected objects are retention locked "
+              f"({s['retentionLocked']:,} of {s['total']:,} overall); only {obj_locked:,} objects "
+              f"({_pct(obj_locked, obj_any)}) sit on a locked SLA out of {obj_any:,} on any SLA.", fix, "fix_now")
+
+
+def ncd_hidden(d):
+    """NAS Cloud Direct SLA names shares use whose settings RSC would not return (unreadable or not found)."""
+    ncd = (d.get("sla") or {}).get("ncd")
+    if not isinstance(ncd, dict):
+        return []
+    return list(ncd.get("unreadable") or []) + list(ncd.get("notFound") or [])
+
+
+def s_ncd_unreadable_slas(d):
+    """NAS Cloud Direct shares protected by SLAs RSC will not show, so their retention controls are unknown."""
+    hidden = ncd_hidden(d)
+    if not hidden:
+        return None
+    n = len(hidden)
+    return _f("S-5", "Immutability", "medium", "NAS Cloud Direct retention controls are not visible in RSC",
+              f"{n} NAS Cloud Direct SLA {'Domain' if n == 1 else 'Domains'} protecting shares could not be read through "
+              "RSC (it refused or could not find them, even when asked by id), so whether their snapshots are "
+              "retention locked or their archives immutable is unknown.",
+              "Confirm retention lock and archive immutability for these SLAs on the NAS Cloud Direct cluster, and ask "
+              "Rubrik Support why RSC will not show them to the assessment role.", "visibility")
 
 
 def s_immutable_archive(d):
@@ -418,9 +463,21 @@ def c_unprotected(d):
     u = d.get("inventory", {}).get("unprotected")
     if not u or not u["total"]:
         return None
-    return _f("C-1", "Coverage", "high", "Active objects with no protection",
-              f"{u['noSla']:,} active objects have no SLA and {u['doNotProtect']:,} are set to Do Not Protect "
-              f"(object records, not distinct workloads; {u['logicalBytes'] / 1e12:,.0f} TB logical).",
+    # No logical TB here: logicalBytes sums object records, so it double counts objects seen from several clusters
+    # and, for Azure native objects, can be a per-snapshot sum.
+    text = (f"{u['noSla']:,} active objects have no SLA and {u['doNotProtect']:,} are set to Do Not Protect "
+            f"(object records, not distinct workloads)")
+    disks = next((t.get("count") or 0 for t in u.get("byType") or []
+                  if isinstance(t, dict) and t.get("key") == "AzureNativeManagedDisk"), 0)
+    if disks:
+        text += f"; {disks:,} are Azure managed disks, most of which belong to Azure VMs counted separately"
+    v = d.get("inventory", {}).get("vmEnvironment")
+    if isinstance(v, dict) and v.get("activeVmEntries") and isinstance(v.get("prodLike"), dict) \
+            and isinstance(v.get("nonProd"), dict):
+        vms = (v["prodLike"].get("unprotected") or 0) + (v["nonProd"].get("unprotected") or 0)
+        text += (f". VMware: {vms:,} distinct VMs are unprotected across {v['activeVmEntries']:,} "
+                 f"cluster records")
+    return _f("C-1", "Coverage", "high", "Active objects with no protection", text + ".",
               "Review each class; assign an SLA or document the exception.", "process")
 
 
@@ -598,8 +655,10 @@ def t_webhooks_failing(d):
     w = d.get("detection", {}).get("webhooks")
     if not _ok(w) or not w.get("failing"):
         return None
-    return _f("T-5", "Alerting", "medium", "Webhook deliveries are failing",
-              f"{w['failing']} of {w['enabled']} enabled webhooks reported a delivery error on their last failure.",
+    # The collector stores lastFailedErrorInfo (code and message) but no timestamp, so recency is unknown.
+    return _f("T-5", "Alerting", "medium", "Webhooks have reported delivery errors",
+              f"{w['failing']} of {w['enabled']} enabled webhooks have a recorded delivery error. RSC does not "
+              "report when, so confirm with the SOC whether events currently arrive.",
               "Check the endpoint, credentials and certificate for each failing webhook.", "fix_now")
 
 
@@ -614,8 +673,10 @@ def t_email_unused(d):
 
 
 def t_template_missing_eventinfo(d):
+    # eventInfo carries Threat Monitoring and threat hunting detail only (RSC docs). Both come with the same edition,
+    # so without Threat Monitoring the template loses nothing.
     r = d.get("detection", {}).get("webhookRouting")
-    if not _ok(r) or not r.get("withoutEventInfo"):
+    if not _ok(r) or not r.get("withoutEventInfo") or _unlicensed(d, "Threat Monitoring"):
         return None
     return _f("T-7", "Alerting", "medium", "Event webhook payload omits threat detail",
               f"{r['withoutEventInfo']} of {r['templateChecked']} event webhooks use a template without eventInfo, so "
@@ -699,7 +760,7 @@ def _offsite(d, rule_id, key, known_key, title, what, fix):
                 f"relic and archived records) was used instead.")
     what_objects = "active protected objects" if active and not fell_back else "object records"
     return _f(rule_id, "Recovery", sev, title,
-              f"{o[key]:,} of {o[known_key]:,} {what_objects} ({share:.0%}) {what} "
+              f"{o[key]:,} of {o[known_key]:,} {what_objects} ({_pct(o[key], o[known_key])}) {what} "
               f"(object records, not distinct workloads).{note}",
               fix, "fix_now")
 
@@ -758,7 +819,7 @@ RULES = [
     mfa_not_enforced, mfa_remember, q_disabled, q_single_approver,
     a_allowlist, a_lockout, a_no_sso, a_password,
     r_admin_share, r_admin_service_accounts, r_admin_without_totp, r_custom_admin_roles, r_sso_admin_groups,
-    s_retention_lock, s_immutable_archive, s_archive_isolation, s_local_retention, c_unprotected, c_nonprod, c_partial, c_backup_health,
+    s_retention_lock, s_ncd_unreadable_slas, s_immutable_archive, s_archive_isolation, s_local_retention, c_unprotected, c_nonprod, c_partial, c_backup_health,
     cl_encryption, cl_tunnel, cl_tpr_unknown, t_threat_monitoring, t_cdm_not_assessed, t_cdm_smart_scan,
     t_open_sensitive,
     t_anomaly_alerts, t_event_forwarding, t_webhooks_failing,

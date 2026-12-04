@@ -3,9 +3,11 @@
 Usage: python3 tests/mock_rsc.py PORT   (writes service-account JSON to tests/.mock-sa.json)
 Answers by substring match on the query text. Paginates `vSphereVmNewConnection` over two pages and denies
 `effectivePermissions` when MOCK_DENY_PERMS=1, so both the happy path and the fallback path can be exercised.
+MOCK_RSC_LOG=<path> appends one JSON line per GraphQL call (cursor and page sizes) so a test can check paging.
 """
 import json
 import os
+import re
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -199,6 +201,25 @@ def estate_answer(q, v):
         return {"archivalPerObjectInfo": PAGE(rows)}
     if "query PlacementNcd(" in q:
         return {"cloudDirectNasShares": PAGE(PLACEMENT_NCD)}
+    # NAS Cloud Direct SLAs, as tenants showed: the type filter returns none, one share points at an NCD SLA RSC
+    # resolves by id, and n-1 (NCD-Gold) is refused as not authorized even when asked by id.
+    if "query NcdSlas(" in q:
+        return {"slaDomains": PAGE([])}
+    if "query NcdShareSlas(" in q:
+        return {"cloudDirectNasShares": PAGE(
+            [{"effectiveSlaDomain": s["effectiveSlaDomain"], "ncdPolicyName": "", "policyName": s["effectiveSlaDomain"]["name"]}
+             for s in PLACEMENT_NCD]
+            + [{"effectiveSlaDomain": {"id": "n-rsc", "name": "NCD-RSC-Daily"}, "ncdPolicyName": "", "policyName": "NCD-RSC-Daily"},
+               {"effectiveSlaDomain": {"id": "UNPROTECTED", "name": "UNPROTECTED"}, "ncdPolicyName": "", "policyName": ""}])}
+    if "query SlaById(" in q:
+        if v.get("id") == "n-rsc":
+            return {"slaDomain": {"id": "n-rsc", "name": "NCD-RSC-Daily", "isRetentionLockedSla": True,
+                                  "retentionLockMode": "COMPLIANCE", "protectedObjectCount": 1,
+                                  "objectTypes": ["NCD_OBJECT_TYPE"], "isDefault": False, "isArchived": False,
+                                  "archivalSpecs": [], "replicationSpecsV2": [],
+                                  "baseFrequency": {"duration": 1, "unit": "DAYS"}}}
+        raise PermissionError("Objects are not authorized. Your RSC role doesn't include the 'View SLA Domain' "
+                              "(VIEW_SLA) permission for the relevant objects.")
     if "query Placement(" in q:
         return {"snappableConnection": PAGE(PLACEMENT)}
     if "query Protected(" in q:
@@ -484,6 +505,11 @@ class H(BaseHTTPRequestHandler):
         if self.path.endswith("/client_token"):
             return self._send(200, {"access_token": "tok", "expires_in": 3600})
         req = json.loads(raw)
+        if LOG:  # one line per GraphQL call, so a test can check how a run paged
+            with open(LOG, "a") as fh:
+                fh.write(json.dumps({"after": (req.get("variables") or {}).get("after"),
+                                     "firsts": re.findall(r"\bfirst:\s*(\d+)", req["query"]),
+                                     "varFirst": (req.get("variables") or {}).get("first")}) + "\n")
         try:
             return self._send(200, {"data": answer(req["query"], req.get("variables") or {})})
         except PermissionError as e:
@@ -491,6 +517,8 @@ class H(BaseHTTPRequestHandler):
         except KeyError as e:
             return self._send(400, {"errors": [{"message": str(e)}]})
 
+
+LOG = os.environ.get("MOCK_RSC_LOG")
 
 if __name__ == "__main__":
     port = int(sys.argv[1])

@@ -13,7 +13,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-SLOW = {"test_powershell_redaction.py", "test_powershell_render.py", "test_links.py"}
+SLOW = {"test_powershell_redaction.py", "test_powershell_render.py", "test_powershell_apostrophe.py", "test_links.py"}
 
 
 def _paths(args):

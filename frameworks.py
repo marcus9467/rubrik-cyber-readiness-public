@@ -46,6 +46,7 @@ MAP = {
     "S-2": ("PR", [H_INTEGRITY, H_BACKUP]),
     "S-3": ("PR", [H_INTEGRITY, H_BACKUP, H_DR]),
     "S-4": ("RC", [H_BACKUP, H_DR]),
+    "S-5": ("PR", [H_INTEGRITY, H_BACKUP]),
     "RP-1": ("PR", [H_BACKUP, H_DR]),
     "RP-2": ("PR", [H_BACKUP, H_DR]),
     "RP-3": ("PR", [H_BACKUP, H_DR]),

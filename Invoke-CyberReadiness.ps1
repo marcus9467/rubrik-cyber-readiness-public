@@ -5,8 +5,8 @@
 .DESCRIPTION
     Read-only. Issues GraphQL queries against Rubrik Security Cloud (RSC) with a service account and writes
     bundle.json (raw), plus bundle.redacted.json and redaction-map.json when -Redact is set.
-    The bundle schema is identical to the Python collector (collect.py), so the assessor renders the report
-    from either one with python3 -m readiness.cli.
+    This is the supported collector. The Python collector (collect.py, preflight.py) is deprecated. The assessor
+    renders the report from the bundle with python3 -m readiness.cli.
 
     Runs on Windows PowerShell 5.1 and PowerShell 7+. No modules to install.
 
@@ -27,8 +27,12 @@
     Also write bundle.redacted.json (safe to send) and redaction-map.json (keep, do not send).
 
 .PARAMETER Preflight
-    Run every collector once and report which sections the role can and cannot read. Writes nothing.
-    Exit code 0 if everything was readable, 1 otherwise.
+    Check the role can read what the collection needs. Runs every collector query once with one record per page,
+    so it takes minutes on any tenant size. Writes nothing. Exit code 0 if everything was readable, 1 otherwise.
+
+.PARAMETER Full
+    With -Preflight: walk every object, as a real collection does. As slow as a collection; also surfaces
+    data-dependent errors such as an archive target RSC cannot read.
 
 .EXAMPLE
     ./Invoke-CyberReadiness.ps1 -ServiceAccount ~/.rubrik/assessment.json -Preflight
@@ -44,7 +48,10 @@ param(
     [Parameter(ParameterSetName = 'Collect')][switch]$Redact,
     [Parameter(ParameterSetName = 'Scoping', Mandatory)][string]$ScopingTemplate,
     [Parameter(ParameterSetName = 'Scoping')][string]$From,
-    [Parameter(ParameterSetName = 'Preflight', Mandatory)][switch]$Preflight
+    [Parameter(ParameterSetName = 'Preflight', Mandatory)][switch]$Preflight,
+    [Parameter(ParameterSetName = 'Preflight')][switch]$Full,
+    # Dot-source with -Load to get the functions without a mandatory parameter prompt (the tests do this).
+    [Parameter(ParameterSetName = 'Load', Mandatory)][switch]$Load
 )
 
 $ErrorActionPreference = 'Stop'
@@ -141,11 +148,17 @@ function Get-IsoUtc([datetime]$When) {
 $script:DateMark = '~~'
 $script:IsoDateRe = [regex]'"(\d{4}-\d{2}-\d{2}T[0-9:.]+(?:Z|[+-]\d{2}:?\d{2})?)"'
 
-function ConvertTo-BundleJson($Object) {
-    $text = ConvertTo-Json -InputObject $Object -Depth 100
-    # Windows PowerShell 5.1 escapes the apostrophe as '; put it back so the JSON matches the Python bundle.
+# Windows PowerShell 5.1 escapes the apostrophe as '; put it back so the JSON matches the Python bundle.
+# Any ConvertTo-Json output that is later embedded in the bundle must go through this first. An error string
+# serialized on its own and then nested gets its backslash doubled, and stripping only ' from that leaves an
+# invalid \' escape (customer bundle, 2026-12-03).
+function Repair-Apostrophe([string]$Text) {
     $escaped = [string][char]92 + 'u0027'
-    return $text.Replace($escaped, [string][char]39)
+    return $Text.Replace($escaped, [string][char]39)
+}
+
+function ConvertTo-BundleJson($Object) {
+    return Repair-Apostrophe (ConvertTo-Json -InputObject $Object -Depth 100)
 }
 
 function Remove-DateMark([string]$Text) { return $Text.Replace('"' + $script:DateMark, '"') }
@@ -190,7 +203,7 @@ function Connect-Rsc([string]$SaPath) {
     $client = @{
         ClientId = $sa.client_id; ClientSecret = $sa.client_secret; TokenUrl = $sa.access_token_uri
         GqlUrl   = ([string]$sa.access_token_uri).Replace('/api/client_token', '/api/graphql')
-        Token    = $null; Expiry = [datetime]::MinValue
+        Token    = $null; Expiry = [datetime]::MinValue; Probe = $false
     }
     Update-RscToken $client
     return $client
@@ -210,6 +223,8 @@ function Update-RscToken($Client) {
     $Client.Expiry = (Get-Date).AddSeconds($ttl - 60)
 }
 
+$script:FirstArgRe = [regex]'\bfirst:\s*\d+'
+
 # 2, 4, 8, 16 seconds, capped at 30. A slow page on a large tenant needs room to recover.
 function Get-Backoff([int]$Attempt) { return [Math]::Min([Math]::Pow(2, $Attempt + 1), 30) }
 
@@ -217,6 +232,13 @@ function Get-Backoff([int]$Attempt) { return [Math]::Min([Math]::Pow(2, $Attempt
 # named instead of coming back as null.
 function Invoke-RscQuery($Client, [string]$Gql, $Variables = @{}, [int]$Retries = 5, [switch]$Strict) {
     if ((Get-Date) -gt $Client.Expiry) { Update-RscToken $Client }
+    if ($Client.Probe) {
+        # Preflight asks the same question with one record per page: a denied field fails the same way.
+        $Gql = $script:FirstArgRe.Replace($Gql, 'first: 1')
+        if ($Variables -is [System.Collections.IDictionary] -and $Variables.Contains('first')) {
+            $v = @{}; foreach ($k in $Variables.Keys) { $v[$k] = $Variables[$k] }; $v['first'] = 1; $Variables = $v
+        }
+    }
     $payload = ConvertTo-Json -InputObject ([ordered]@{ query = $Gql; variables = $Variables }) -Depth 20
     $bytes = [Text.Encoding]::UTF8.GetBytes($payload)
     $headers = @{ Authorization = "Bearer $($Client.Token)" }
@@ -236,7 +258,7 @@ function Invoke-RscQuery($Client, [string]$Gql, $Variables = @{}, [int]$Retries 
         $marked = $script:IsoDateRe.Replace($r.Text, '"' + $script:DateMark + '$1"')
         $body = $marked | ConvertFrom-Json
         if ($body.errors -and ($Strict -or -not $body.data)) {
-            $e = ConvertTo-Json -InputObject $body.errors -Depth 20 -Compress
+            $e = Repair-Apostrophe (ConvertTo-Json -InputObject $body.errors -Depth 20 -Compress)
             throw $e.Substring(0, [Math]::Min(500, $e.Length))
         }
         if ($null -eq $body.data) { return [pscustomobject]@{} }
@@ -263,7 +285,7 @@ function Invoke-RscPaginate($Client, [string]$Gql, [string]$Path, $Variables = @
             $of = if ($conn.count) { " of $($conn.count)" } else { '' }
             Write-Host "  ${Path}: $($nodes.Count)$of records, $pages pages"
         }
-        if (-not $conn.pageInfo.hasNextPage) { return , $nodes.ToArray() }
+        if ($Client.Probe -or -not $conn.pageInfo.hasNextPage) { return , $nodes.ToArray() }
         $after = $conn.pageInfo.endCursor
     }
 }
@@ -376,12 +398,70 @@ query Slas($after: String) {
   }
 }
 '@
-    $slas = Invoke-RscPaginate $Client $q 'slaDomains'
+    # Invoke-RscPaginate returns its array with the unary comma; a List keeps later additions flat.
+    $slas = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in (Invoke-RscPaginate $Client $q 'slaDomains')) { $slas.Add($s) }
+    # NAS Cloud Direct, as in collectors/sla.py: ask for NCD SLAs by type, then by id for any a share still points
+    # at. An id RSC refuses to show (not authorized) or cannot find is named, never dropped silently.
+    $known = @{}; foreach ($s in $slas) { if ($s.id) { $known[[string]$s.id] = $true } }
+    $errs = [System.Collections.Generic.List[string]]::new()
+    $ncdQ = $q.Replace('query Slas($after: String)', 'query NcdSlas($after: String)').Replace(
+        'shouldShowProtectedObjectCount: true)',
+        'shouldShowProtectedObjectCount: true, filter: [{field: OBJECT_TYPE, objectTypeList: [NCD_OBJECT_TYPE]}])')
+    try {
+        foreach ($s in (Invoke-RscPaginate $Client $ncdQ 'slaDomains')) {
+            if ($s.id -and -not $known.ContainsKey([string]$s.id)) { $known[[string]$s.id] = $true; $slas.Add($s) }
+        }
+    } catch { $errs.Add("ncd slas: $(([string]$_.Exception.Message).Substring(0, [Math]::Min(150, ([string]$_.Exception.Message).Length)))") }
+    $shareQ = @'
+query NcdShareSlas($after: String) {
+  cloudDirectNasShares(after: $after, first: 500) {
+    count
+    nodes { effectiveSlaDomain { id name } ncdPolicyName policyName }
+    pageInfo { hasNextPage endCursor }
+  }
+}
+'@
+    $pseudo = @('UNPROTECTED', 'DO_NOT_PROTECT', 'INHERIT')
+    $referenced = [ordered]@{}; $policies = [System.Collections.Generic.SortedSet[string]]::new()
+    try {
+        foreach ($n in (Invoke-RscPaginate $Client $shareQ 'cloudDirectNasShares')) {
+            $e = $n.effectiveSlaDomain
+            if ($e -and $e.id -and ($pseudo -notcontains [string]$e.id)) { $referenced[[string]$e.id] = $e.name }
+            foreach ($p in @($n.ncdPolicyName, $n.policyName)) {
+                if ($p -and ($pseudo -notcontains [string]$p)) { [void]$policies.Add([string]$p) }
+            }
+        }
+    } catch { $errs.Add("ncd shares: $(([string]$_.Exception.Message).Substring(0, [Math]::Min(150, ([string]$_.Exception.Message).Length)))") }
+    $fields = $q.Substring($q.IndexOf('      id name'), $q.IndexOf('    pageInfo') - $q.IndexOf('      id name')).TrimEnd()
+    $fields = $fields.Substring(0, $fields.LastIndexOf('}')).TrimEnd()
+    $byIdQ = "query SlaById(`$id: UUID!) {`n  slaDomain(id: `$id) {`n$fields`n  }`n}"
+    $unreadable = [System.Collections.Generic.List[string]]::new()
+    $missing = [System.Collections.Generic.List[string]]::new()
+    foreach ($sid in @($referenced.Keys)) {
+        if ($known.ContainsKey($sid)) { continue }
+        $nm = $referenced[$sid]; if (-not $nm) { $nm = $sid }
+        $s = $null
+        try { $s = (Invoke-RscQuery $Client $byIdQ @{ id = $sid } -Strict).slaDomain }
+        catch {
+            # Not authorized even for an admin role on a lab tenant: the SLA exists, its settings are unknown.
+            if ("$($_.Exception.Message)" -match 'authoriz') { $unreadable.Add([string]$nm) } else { $missing.Add([string]$nm) }
+            continue
+        }
+        if ($s -and $s.id) { $known[[string]$s.id] = $true; $slas.Add($s) } else { $missing.Add([string]$nm) }
+    }
+    $ncd = [ordered]@{
+        referenced  = $referenced.Count
+        resolved    = $referenced.Count - $unreadable.Count - $missing.Count
+        unreadable  = @($unreadable | Sort-Object)
+        notFound    = @($missing | Sort-Object)
+        policyNames = @($policies)
+    }
     # Skip the pseudo-SLAs RSC returns for unprotected / do-not-protect, they have no config.
     $real = @($slas | Where-Object { (Test-Prop $_ 'isRetentionLockedSla') -and -not $_.isArchived })
     $locked = @($real | Where-Object { $_.isRetentionLockedSla })
     $inUse = @($real | Where-Object { $_.protectedObjectCount -gt 0 })
-    return [ordered]@{
+    $out = [ordered]@{
         total                = $real.Count
         retentionLocked      = $locked.Count
         inUse                = $inUse.Count
@@ -395,7 +475,10 @@ query Slas($after: String) {
         withReplication      = @($real | Where-Object { Test-Any $_.replicationSpecsV2 }).Count
         lockModes            = Get-Tally ($real | ForEach-Object { $_.retentionLockMode })
         slas                 = $real
+        ncd                  = $ncd
     }
+    if ($errs.Count) { $out['errors'] = @($errs) }
+    return $out
 }
 
 function Get-RcAccess($Client) {
@@ -656,6 +739,12 @@ function Get-RcHunts($Client, [datetime]$Now = (Get-Date)) {
     $totalQ = 'query { threatHunts { count } }'
     $rowsQ = 'query($begin: DateTime) { threatHunts(beginTime: $begin) { count nodes { startTime } } }'
     $begin = Get-IsoUtc ($Now.AddDays(-$script:HuntWindowDays))
+    if ($Client.Probe) {
+        # The all-time count is 90s on a tenant with ~5k hunts (RSC counts them all; first: is ignored). The windowed
+        # query reads the same type and fields in about 2s, so the probe asks only that.
+        $recent = (Invoke-RscQuery $Client $rowsQ @{ begin = $begin }).threatHunts
+        return [ordered]@{ total = $null; last90 = $recent.count; latest = $null }
+    }
     $total = (Invoke-RscQuery $Client $totalQ).threatHunts.count
     if (-not $total) { return [ordered]@{ total = 0; last90 = 0; latest = $null } }
     $recent = (Invoke-RscQuery $Client $rowsQ @{ begin = $begin }).threatHunts
@@ -1368,8 +1457,9 @@ function Invoke-RscPaginateCapped($Client, [string]$Gql, [string]$Path, [int]$Ca
         if ($null -eq $conn) { throw "no connection at '$Path' in the response" }
         if (-not $haveCount) { $haveCount = $true; if (Test-Prop $conn 'count') { $count = $conn.count } }
         foreach ($n in @($conn.nodes)) { if ($null -ne $n) { $nodes.Add($n) } }
-        if (-not $conn.pageInfo.hasNextPage) {
-            return [pscustomobject]@{ Nodes = $nodes.ToArray(); Count = $count; Truncated = $false }
+        if ($Client.Probe -or -not $conn.pageInfo.hasNextPage) {
+            # A probe stops at one page; Truncated stays honest so the per-type count query is still exercised.
+            return [pscustomobject]@{ Nodes = $nodes.ToArray(); Count = $count; Truncated = [bool]($Client.Probe -and $conn.pageInfo.hasNextPage) }
         }
         if ($nodes.Count -ge $Cap) {
             return [pscustomobject]@{ Nodes = $nodes.GetRange(0, $Cap).ToArray(); Count = $count; Truncated = $true }
@@ -2083,7 +2173,7 @@ function Get-RcRestores($Client) {
         for ($page = 0; $page -lt $maxPages; $page++) {
             $conn = (Invoke-RscQuery $Client $seriesQ @{ after = $after; first = $pageSize; types = $recoveryTypes; since = $since }).activitySeriesConnection
             foreach ($n in @($conn.nodes)) { if ($null -ne $n) { $nodes.Add($n) } }
-            if (-not $conn.pageInfo.hasNextPage) { break }
+            if ($Client.Probe -or -not $conn.pageInfo.hasNextPage) { break }
             $after = $conn.pageInfo.endCursor
             if ($page -eq $maxPages - 1) { $truncated = $true }
         }
@@ -2272,6 +2362,13 @@ function Protect-Bundle($Bundle) {
     foreach ($s in (Get-List (Get-Prop (& $sect 'sla') 'slas'))) {
         Protect-Field $ps $s 'id' 'sla'
         Protect-Field $ps $s 'name' 'sla'
+    }
+    # NAS Cloud Direct policy names are SLA names too; same kind so one name keeps one pseudonym.
+    $ncd = Get-Prop (& $sect 'sla') 'ncd'
+    if (Test-IsMap $ncd) {
+        foreach ($k in @('unreadable', 'notFound', 'policyNames')) {
+            if (Test-Prop $ncd $k) { Set-Prop $ncd $k @(Get-List (Get-Prop $ncd $k) | ForEach-Object { Get-Pseudonym $ps 'sla' $_ }) }
+        }
     }
 
     # Offsite: SLA, archive location and replication cluster names. Scoring reads only the counts.
@@ -2703,22 +2800,31 @@ function Get-RestartProbes($Client) {
     }
 }
 
-function Invoke-Preflight($Client) {
+# Default: every collector runs in probe mode, one record per page and one page per connection, so each query is
+# asked once and a denied field is named. That answers "can this role read it" in minutes on any tenant size.
+# -Full runs every collector to completion (as long as a real collection) and also surfaces data-dependent errors
+# such as an archive target RSC cannot read.
+function Invoke-Preflight($Client, [bool]$Full = $false) {
     Write-Host "authenticated to $($Client.GqlUrl.Split('/api')[0])"
+    $Client.Probe = -not $Full
+    Write-Host $(if ($Full) { 'mode: full (every object, as long as a collection)' } else { 'mode: probe (one record per query; -Full to walk every object)' })
     $bad = 0
+    $started = Get-Date
     foreach ($name in $script:Collectors.Keys) {
+        $t0 = Get-Date
         try { $data = & $script:Collectors[$name] $Client }
         catch {
             $bad++
             Write-Host ("FAIL  {0}: {1}" -f $name, (Get-Str $_.Exception.Message).Substring(0, [Math]::Min(140, (Get-Str $_.Exception.Message).Length)))
             continue
         }
+        $secs = '{0,5:N1}s' -f ((Get-Date) - $t0).TotalSeconds
         $sub = @(Get-Failures $data)
         if ($sub.Count) {
             $bad += $sub.Count
             foreach ($f in $sub) { Write-Host ("FAIL  {0}.{1}: {2}" -f $name, $f.Path, $f.Message.Substring(0, [Math]::Min(140, $f.Message.Length))) }
         }
-        else { Write-Host "ok    $name" }
+        else { Write-Host "ok    $name  $secs" }
     }
     Write-Host 'restart query probes:'
     foreach ($p in (Get-RestartProbes $Client)) {
@@ -2745,6 +2851,8 @@ function Invoke-Preflight($Client) {
         Write-Host "$bad problem(s): grant the missing view permissions or expect those areas to be reported as not assessed"
     }
     else { Write-Host 'all collectors can read' }
+    $Client.Probe = $false
+    Write-Host ('preflight took {0:N0}s' -f ((Get-Date) - $started).TotalSeconds)
     return $(if ($bad) { 1 } else { 0 })
 }
 
@@ -2817,6 +2925,6 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     if (-not $ServiceAccount) { throw 'ServiceAccount is required (-ServiceAccount <path to service account JSON>)' }
     $client = Connect-Rsc $ServiceAccount
-    if ($Preflight) { exit (Invoke-Preflight $client) }
+    if ($Preflight) { exit (Invoke-Preflight $client $Full.IsPresent) }
     Invoke-Collect $client $Customer $Out $Redact.IsPresent
 }

@@ -1,4 +1,7 @@
-"""Check what a service account can actually read, before a full collection.
+"""DEPRECATED (2026-12-04): use Invoke-CyberReadiness.ps1 -Preflight, which probes one record per query and finishes
+in minutes. This file walks every object (as long as a collection) and will be removed.
+
+Check what a service account can actually read, before a full collection.
 
 Usage: python3 preflight.py --sa ~/.rubrik/<instance>.json
 
@@ -96,6 +99,8 @@ def probe(client):
 
 
 def main():
+    print("preflight.py is deprecated and will be removed. Use Invoke-CyberReadiness.ps1 -ServiceAccount <sa.json> "
+          "-Preflight (minutes, not a full walk).", file=sys.stderr)
     ap = argparse.ArgumentParser()
     ap.add_argument("--sa", required=True)
     args = ap.parse_args()
