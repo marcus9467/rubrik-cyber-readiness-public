@@ -123,6 +123,26 @@ A query the role cannot run is recorded as an error for that section. The report
 assessed" instead of scoring it, so a missing permission never produces a falsely clean score. Preflight lists each
 denied section by name, and RSC's message names the missing permission (for example `(VIEW_SECURITY_POLICY)`).
 
+**Preflight probes; it does not walk every object.** `-Preflight` asks every collector query once with one record per
+page, so it takes a few minutes on any tenant size. A denied field fails the same way under one record as under a full
+page. `-Preflight -Full` walks every object, as the collection does, and also reports data errors a single record
+cannot show, such as an archive target RSC fails to read. The Python `preflight.py` is deprecated.
+
+**Some NAS Cloud Direct SLA Domains are not readable through RSC, even for an admin role.** Shares can point at an
+NCD SLA that the SLA listing never returns. Asked for by id, RSC answers "not authorized ... VIEW_SLA for the relevant
+objects", with both the 35-permission role and a full admin account (lab tenant, 2026-12-04). Granting VIEW_SLA does
+not fix it. The collector names these SLAs in `sla.ncd.unreadable`: their retention lock and immutability must be
+confirmed on the NAS Cloud Direct cluster. Do not ask the customer for a permission.
+
+**`NOT_ENTITLED` on recovery plans is the edition, not the role.** A Business Edition tenant was denied
+`recoveryPlansBasicInfo` with "Not entitled to access this resource" and no permission named; the collector tags it
+`NOT_ENTITLED`. Orchestrated Recovery is Enterprise Edition only, so there is nothing to read. Do not ask the customer
+to add a permission for it.
+
+The same tenant was denied the threat hunt queries for lack of `VIEW_THREAT_HUNT_RESULTS`. On Business Edition that
+also changes nothing, because Threat Hunting and Threat Monitoring are Enterprise Edition only, but grant the full 35
+anyway so a later upgrade is assessed without a new role.
+
 A probe that RSC answers with "Account does not have the appropriate features enabled" prints `n/a` and is not
 counted as a problem. That means a tenant feature is off; no permission fixes it. Do not ask the customer to grant
 anything for an `n/a` line.

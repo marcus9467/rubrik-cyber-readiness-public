@@ -110,6 +110,12 @@ def redact_bundle(bundle):
     for s in d.get("sla", {}).get("slas", []) or []:
         s["id"] = ps("sla", s.get("id"))
         s["name"] = ps("sla", s.get("name"))
+    # NAS Cloud Direct policy names are SLA names too; same kind so one name keeps one pseudonym.
+    ncd = d.get("sla", {}).get("ncd")
+    if isinstance(ncd, dict):
+        for k in ("unreadable", "notFound", "policyNames"):
+            if isinstance(ncd.get(k), list):
+                ncd[k] = [ps("sla", n) for n in ncd[k]]
 
     # Offsite: SLA, archive location and replication cluster names. Scoring reads only the counts.
     # Use the same kinds as the SLA and cluster sections so one real name gets one pseudonym everywhere.

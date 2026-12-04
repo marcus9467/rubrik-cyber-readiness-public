@@ -17,7 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 # Real names the mock serves. None may appear in a redacted bundle.
-NAMES = ("nyc-01", "philly-01", "rcv-az", "acme-philly", "acme-epic-db01", "jane.doe", "Acme-Offsite-Gold")
+NAMES = ("nyc-01", "philly-01", "rcv-az", "acme-philly", "acme-epic-db01", "jane.doe", "Acme-Offsite-Gold",
+         "NCD-Gold", "NCD-RSC-Daily")
 
 
 def _free_port():
@@ -87,6 +88,11 @@ def test_powershell_redacted_bundle_has_no_real_names_and_matches_python():
         # Restart sections: same values in both runtimes (unredacted, so ids and names compare directly).
         py_raw = json.loads((d / "PY" / "bundle.json").read_text())["data"]
         ps_raw = json.loads((d / "PS" / "bundle.json").read_text())["data"]
+        # NAS Cloud Direct SLAs: same summary in both runtimes; the resolvable one joins the SLA list.
+        assert py_raw["sla"]["ncd"] == ps_raw["sla"]["ncd"], (py_raw["sla"]["ncd"], ps_raw["sla"]["ncd"])
+        assert py_raw["sla"]["ncd"]["unreadable"] == ["NCD-Gold"] and py_raw["sla"]["ncd"]["notFound"] == []
+        assert any(s["id"] == "n-rsc" for s in py_raw["sla"]["slas"])
+        assert any(s["id"] == "n-rsc" for s in ps_raw["sla"]["slas"])
         for sec in ("saas", "licensing", "restores", "directory", "placement"):
             if sec == "placement":
                 # Both runtimes copy RSC's error text verbatim, but re-serialise it: Python writes '": "', PowerShell
@@ -126,15 +132,13 @@ def test_powershell_without_interview_has_no_interview_keys():
         assert "interview" not in b["data"] and "interview" not in b["status"]
 
 
-
-
-def test_preflight_probes_match_between_python_and_powershell():
-    if not shutil.which("pwsh"):
-        print("skipped: pwsh not installed")
-        return
+def _preflight(tmp, *extra):
+    """Run -Preflight against the mock; return (result, list of logged GraphQL calls)."""
     port = _free_port()
+    log = Path(tmp) / f"calls{'-'.join(extra)}.jsonl"
+    env = {**__import__("os").environ, "MOCK_RSC_LOG": str(log)}
     mock = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_rsc.py"), str(port)],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=ROOT, env=env)
     try:
         sa = ROOT / "tests" / ".mock-sa.json"
         for _ in range(50):
@@ -145,20 +149,45 @@ def test_preflight_probes_match_between_python_and_powershell():
                 except OSError:
                     pass
             time.sleep(0.1)
-        py = subprocess.run([sys.executable, str(ROOT / "preflight.py"), "--sa", str(sa)],
-                            capture_output=True, text=True, timeout=120)
         ps = subprocess.run(["pwsh", "-NoProfile", "-File", str(ROOT / "Invoke-CyberReadiness.ps1"),
-                             "-ServiceAccount", str(sa), "-Preflight"], capture_output=True, text=True, timeout=180)
+                             "-ServiceAccount", str(sa), "-Preflight", *extra], capture_output=True, text=True, timeout=180)
     finally:
         mock.terminate()
+        mock.wait()
+    calls = [json.loads(ln) for ln in log.read_text().splitlines()] if log.exists() else []
+    return ps, calls
+
+
+def test_preflight_probe_asks_one_record_per_query_and_never_pages():
+    # A 50k-object tenant took 25 minutes because preflight ran every collector to completion. The probe asks
+    # each query once with first: 1; walking every object is opt-in with -Full.
+    if not shutil.which("pwsh"):
+        print("skipped: pwsh not installed")
+        return
+    with tempfile.TemporaryDirectory() as d:
+        probe, pcalls = _preflight(d)
+        full, fcalls = _preflight(d, "-Full")
+    assert "mode: probe" in probe.stdout and "mode: full" in full.stdout
+    assert pcalls and all(c["after"] is None for c in pcalls), "probe followed a cursor"
+    assert all(f == "1" for c in pcalls for f in c["firsts"]), [c for c in pcalls if any(f != "1" for f in c["firsts"])]
+    assert all(c["varFirst"] in (None, 1) for c in pcalls)
+    assert any(c["after"] for c in fcalls), "full run should page the mock's two-page connections"
+
+    def fails(out):
+        return sorted(ln.split(":")[0] for ln in out.splitlines() if ln.startswith("FAIL"))
 
     def probes(out):
         lines = out.splitlines()
-        return [ln for ln in lines[lines.index("restart query probes:") + 1:-1]]
-    # The mock denies two non-restart queries on purpose, so both exit 1; only the probe block is compared.
-    assert py.returncode == ps.returncode == 1, (py.stdout + py.stderr, ps.stdout + ps.stderr)
-    assert len(probes(py.stdout)) == 11 and all(ln.startswith("ok") for ln in probes(py.stdout)), py.stdout
-    assert probes(py.stdout) == probes(ps.stdout), (py.stdout, ps.stdout)
+        i = lines.index("restart query probes:")
+        j = next(n for n, ln in enumerate(lines) if ln.startswith("silent-gap"))
+        return lines[i + 1:j]
+    # Same permission denials either way; -Full also reports the data-dependent unreadable archive target.
+    assert probe.returncode == full.returncode == 1, probe.stdout + probe.stderr
+    assert "FAIL  access.passwordPolicy" in probe.stdout and "FAIL  threat.roots.GCP_NATIVE_PROJECT" in probe.stdout
+    assert set(fails(probe.stdout)) <= set(fails(full.stdout)), (probe.stdout, full.stdout)
+    assert len(probes(probe.stdout)) == 11 and all(ln.startswith("ok") for ln in probes(probe.stdout)), probe.stdout
+    assert probes(probe.stdout) == probes(full.stdout)
+    assert "preflight took" in probe.stdout
 
 
 def test_powershell_partial_licensing_status_and_redaction():
@@ -170,7 +199,7 @@ def test_powershell_partial_licensing_status_and_redaction():
         script.write_text("""
 param($Collector, $Folder)
 $ErrorActionPreference = 'Stop'
-. $Collector
+. $Collector -Load
 $script:Collectors = [ordered]@{ licensing = {
     [ordered]@{ products = @(); errors = @('products: tenant-review.example.invalid') }
 } }

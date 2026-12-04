@@ -26,22 +26,17 @@ findings, evidence, fix steps and a 30/60/90 day roadmap.
 
 You need:
 
-- **PowerShell 7** or **Python 3**. Either one works. You do not need both.
+- **PowerShell**: Windows PowerShell 5.1 or PowerShell 7. No modules to install.
 - Network access from your machine to your RSC address (the host in the service account file).
 - An RSC user who can create service accounts and roles.
 
 You do **not** need Chrome, fonts or any Rubrik assets.
-
-> **Windows PowerShell 5.1 is not yet verified.** If your machine only has the older "Windows PowerShell"
-> (blue window, `powershell.exe`), install PowerShell 7 or use the Python option.
 
 Get this folder from your Rubrik contact (zip or repository), then open a terminal inside it:
 
 ```
 cd rubrik-cyber-readiness-public
 ```
-
-Python users also run `pip install requests`. PowerShell needs nothing else.
 
 If Windows blocks the script, start it with
 `powershell -ExecutionPolicy Bypass -File .\Invoke-CyberReadiness.ps1 ...`.
@@ -64,28 +59,26 @@ scope makes coverage look lower than it is, and the report cannot tell the diffe
 
 ## 2. Run preflight
 
-Preflight signs in and checks that the account can read everything. It writes nothing.
-
-PowerShell:
+Preflight signs in and checks that the account can read everything. It asks each query once, with one record, so
+it takes a few minutes however large your tenant is. It writes nothing.
 
 ```
 ./Invoke-CyberReadiness.ps1 -ServiceAccount ~/.rubrik/assessment.json -Preflight
 ```
 
-Python:
-
-```
-python3 preflight.py --sa ~/.rubrik/assessment.json
-```
-
-You will see one line per area:
+You will see one line per area, with its time:
 
 ```
 authenticated to https://<your-instance>.my.rubrik.com
-ok    identity
-ok    mfa
+mode: probe (one record per query; -Full to walk every object)
+ok    identity    1.4s
+ok    mfa    0.2s
 FAIL  access.rolePermissions: <reason>
+...
+preflight took 49s
 ```
+
+Add `-Full` to walk every object, as the collection does. It takes as long as a collection and is rarely needed.
 
 | Result | What it means | What to do |
 |---|---|---|
@@ -94,26 +87,18 @@ FAIL  access.rolePermissions: <reason>
 
 ## 3. Collect
 
-PowerShell:
-
 ```
 ./Invoke-CyberReadiness.ps1 -ServiceAccount ~/.rubrik/assessment.json -Customer ACME -Redact
 ```
 
-Python:
-
-```
-python3 collect.py --sa ~/.rubrik/assessment.json --customer ACME --redact
-```
-
 Replace `ACME` with a short name for your organization.
 
-| PowerShell | Python | Meaning |
-|---|---|---|
-| `-ServiceAccount` | `--sa` | Path to the service account JSON (required) |
-| `-Customer` | `--customer` | Short label for the output folder and report (required) |
-| `-Redact` | `--redact` | Also write the redacted file and the redaction map. Always use this. |
-| `-Out` | `--out` | Output folder. Default `~/CyberReadiness` (PowerShell) or `~/.local/share/cyber-readiness` (Python) |
+| Switch | Meaning |
+|---|---|
+| `-ServiceAccount` | Path to the service account JSON (required) |
+| `-Customer` | Short label for the output folder and report (required) |
+| `-Redact` | Also write the redacted file and the redaction map. Always use this. |
+| `-Out` | Output folder. Default `~/CyberReadiness` |
 
 If one area fails, it is recorded and the run continues.
 
@@ -200,11 +185,13 @@ last-login times. It never reads or writes client secrets.
 | A whole area shows "not assessed" | The query failed or was denied | Run preflight to see which one and why |
 | Coverage looks too low | Role scoped to part of the hierarchy | Re-scope the role to all objects |
 | `...running scripts is disabled` (PowerShell) | Windows execution policy | `powershell -ExecutionPolicy Bypass -File .\Invoke-CyberReadiness.ps1 ...` |
-| `ModuleNotFoundError: requests` | Dependency missing | `pip install requests` |
 
 ## Known limits
 
-- **Not yet verified on Windows PowerShell 5.1.** Use PowerShell 7 or Python.
+- **Windows PowerShell 5.1 has run in the field, but is less tested than PowerShell 7.** If 5.1 gives trouble,
+  use PowerShell 7.
+- **The Python collector (`collect.py`, `preflight.py`) is deprecated** and will be removed. Use the PowerShell
+  script.
 - **Minimum role not fully confirmed.** Read-only Administrator may not cover every query. Preflight tells you.
 - **Redaction is name-based.** Review the file before you send it.
 - **Use the current version.** Files made by older versions of this toolkit can contain SLA, archive target and

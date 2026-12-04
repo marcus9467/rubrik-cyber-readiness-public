@@ -116,12 +116,69 @@ def test_account_owner_limit():
     assert "ID-3" in ids(b)
 
 
+def _find(b, rid):
+    return next(f for f in score(b)["findings"] if f["id"] == rid)
+
+
 def test_retention_lock_severity_scales():
     b = hardened()
-    b["data"]["sla"].update(inUse=10, inUseLocked=0)
-    assert next(f for f in score(b)["findings"] if f["id"] == "S-1")["severity"] == "high"
-    b["data"]["sla"]["inUseLocked"] = 3
-    assert next(f for f in score(b)["findings"] if f["id"] == "S-1")["severity"] == "medium"
+    b["data"]["sla"].update(inUse=10, inUseLocked=0, objectsOnLockedSlas=0)
+    assert _find(b, "S-1")["severity"] == "high"
+    b["data"]["sla"].update(inUseLocked=3, objectsOnLockedSlas=3)
+    assert _find(b, "S-1")["severity"] == "medium"
+
+
+def test_retention_lock_minority_keeps_few_wording():
+    b = hardened()
+    b["data"]["sla"].update(inUse=10, inUseLocked=3, retentionLocked=3, total=12,
+                            objectsOnLockedSlas=200, objectsOnAnySla=1000)
+    f = _find(b, "S-1")
+    assert f["title"] == "Few SLAs use retention lock"
+    assert "3 of 10 SLAs with protected objects are retention locked" in f["evidence"]
+    assert "only 200 objects (20%)" in f["evidence"]
+
+
+def test_retention_lock_majority_leads_with_unlocked():
+    # The real render: 114 of 128 locked, 10,200 of 10,589 objects locked. Not "few", not "only", not high.
+    b = hardened()
+    b["data"]["sla"].update(inUse=128, inUseLocked=114, retentionLocked=120, total=148,
+                            objectsOnLockedSlas=10200, objectsOnAnySla=10589)
+    f = _find(b, "S-1")
+    assert f["title"] == "Some SLAs are not retention locked"
+    assert f["evidence"].startswith("14 of 128 SLAs with protected objects are not retention locked "
+                                    "(28 of 148 overall); 389 of 10,589 objects")
+    assert "only" not in f["evidence"] and f["severity"] == "low"
+
+
+def test_pct_edges():
+    from score import _pct
+    assert _pct(0, 6254) == "0%"
+    assert _pct(1, 6254) == "<1%"
+    assert _pct(17, 6254) == "<1%"
+    assert _pct(6253, 6254) == ">99%"
+    assert _pct(6254, 6254) == "100%"
+    assert _pct(1, 4) == "25%"
+    assert _pct(0, 0) == "0%"
+
+
+def test_offsite_text_never_says_zero_percent():
+    b = hardened()
+    b["data"]["offsite"].update(objectsReplicationKnown=6254, noReplication=17, basis="active-protected")
+    assert "17 of 6,254 active protected objects (<1%)" in _find(b, "RP-1")["evidence"]
+
+
+def test_unprotected_drops_tb_and_adds_vmware_and_disks():
+    b = hardened()
+    b["data"]["inventory"]["unprotected"] = {
+        "total": 33300, "noSla": 33292, "doNotProtect": 8, "logicalBytes": 117601e12,
+        "byType": [{"key": "AzureNativeManagedDisk", "count": 900}, {"key": "VmwareVirtualMachine", "count": 50}]}
+    f = _find(b, "C-1")
+    assert "TB" not in f["evidence"] and "object records, not distinct workloads" in f["evidence"]
+    assert "900 are Azure managed disks, most of which belong to Azure VMs counted separately" in f["evidence"]
+    assert "VMware" not in f["evidence"]  # fixture vmEnvironment has no activeVmEntries
+    b["data"]["inventory"]["vmEnvironment"].update(
+        activeVmEntries=120, prodLike={"total": 40, "unprotected": 30}, nonProd={"total": 10, "unprotected": 5})
+    assert "VMware: 35 distinct VMs are unprotected across 120 cluster records." in _find(b, "C-1")["evidence"]
 
 
 def test_threat_ignores_empty_and_error_roots():
@@ -362,6 +419,10 @@ def test_failing_webhooks():
     b = hardened()
     b["data"]["detection"]["webhooks"]["failing"] = 1
     assert "T-5" in ids(b)
+    f = next(f for f in score(b)["findings"] if f["id"] == "T-5")
+    assert f["title"] == "Webhooks have reported delivery errors"
+    assert "1 of 1 enabled webhooks have a recorded delivery error" in f["evidence"]
+    assert "RSC does not report when" in f["evidence"] and "failing" not in f["title"]
 
 
 def test_recovery_plan_rules():
